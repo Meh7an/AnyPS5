@@ -1087,6 +1087,33 @@ void heldTests(const Context& context) {
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "released textures were not evicted down to the budget");
 }
 
+bool poolReclaimTests(const Context& context) {
+    const auto heaps = std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    if (std::none_of(context.memory.memoryHeaps, context.memory.memoryHeaps + heaps, [](const VkMemoryHeap& heap) { return (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0; })) return false;
+    constexpr std::size_t IdleBytes = std::size_t{3} << 20u;
+    ClearCachedTextures(context.device);
+    { DeviceBuffer idle(context, IdleBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); }
+    Block block(context);
+    Sampled(context, block.Surface(0));
+    const auto bytes = TextureCacheUsage().sampledBytes;
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity + 2u <= Surfaces, "a snapshot of the 256 KiB surface counts " + std::to_string(bytes) + " bytes, more surfaces than the block holds fill the budget");
+    for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    const auto before = TextureCacheUsage().poolReclaimedBytes;
+    Sampled(context, block.Surface(capacity));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Sampled(context, block.Surface(capacity + 1u));
+    const auto reclaimed = TextureCacheUsage().poolReclaimedBytes - before;
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoSampledPoolReclaim)) {
+        Require(reclaimed == 0, "the sampled texture cache released " + std::to_string(reclaimed) + " bytes of idle device buffers with APS5_NO_SAMPLED_POOL_RECLAIM set");
+    } else {
+        Require(reclaimed >= IdleBytes, "the sampled texture cache at its budget released " + std::to_string(reclaimed) + " bytes of idle device buffers, not the " + std::to_string(IdleBytes) + "-byte buffer idle for over a second");
+    }
+    Require(TextureCacheUsage().sampledBytes <= Budget, "the sampled texture cache holds more than its forced budget after releasing idle device buffers");
+    ClearCachedTextures(context.device);
+    return true;
+}
+
 void releasedTests(Context context) {
     PlaceholderImages placeholders(context);
     context.placeholderImages = &placeholders;
@@ -2085,6 +2112,15 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             lookupMemoProofTests(context, mode);
             std::puts("sampled lookup memo proof tests passed");
+            return 0;
+        }
+        if (mode == "pool-reclaim") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (!poolReclaimTests(context)) {
+                std::puts("skipped, the device has no device-local heap");
+                return VulkanTestSkipped;
+            }
+            std::puts("sampled texture cache idle pool reclaim tests passed");
             return 0;
         }
         if (mode == "surface-import") {

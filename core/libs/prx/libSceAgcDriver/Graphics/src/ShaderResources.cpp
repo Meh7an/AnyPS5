@@ -236,6 +236,8 @@ struct TextureCache {
         std::uint64_t evicted = 0;
         std::uint64_t passed = 0;
         std::uint64_t stale = 0;
+        std::uint64_t reclaims = 0;
+        std::uint64_t reclaimed = 0;
     } counts;
     std::chrono::steady_clock::time_point countsReported = std::chrono::steady_clock::now();
     VkPhysicalDevice budgetDevice = VK_NULL_HANDLE;
@@ -245,6 +247,7 @@ struct TextureCache {
     std::uint64_t reportedStorage = 0;
     std::chrono::steady_clock::time_point reportedAt{};
     std::uint64_t erasures = 0;
+    std::uint64_t poolReclaimed = 0;
 };
 
 TextureCache& Textures() {
@@ -464,7 +467,7 @@ void reportCacheCounts(TextureCache& cache, std::uint64_t budget) {
     cache.countsReported = now;
     const auto held = snapshotsHeld(cache);
     const auto counts = std::exchange(cache.counts, {});
-    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu; host copies of guest bytes kept to compare: %llu MiB in %llu entries + %llu MiB spare, %llu more entries keep %llu KiB of page digests instead (none in the budget)\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(held.copyBytes >> 20u), static_cast<unsigned long long>(held.copyEntries), static_cast<unsigned long long>(cache.spareBytes >> 20u), static_cast<unsigned long long>(held.digestEntries), static_cast<unsigned long long>(held.digestBytes >> 10u));
+    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu; host copies of guest bytes kept to compare: %llu MiB in %llu entries + %llu MiB spare, %llu more entries keep %llu KiB of page digests instead (none in the budget); idle device pool buffers released to make room: %llu times, %llu MiB\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(held.copyBytes >> 20u), static_cast<unsigned long long>(held.copyEntries), static_cast<unsigned long long>(cache.spareBytes >> 20u), static_cast<unsigned long long>(held.digestEntries), static_cast<unsigned long long>(held.digestBytes >> 10u), static_cast<unsigned long long>(counts.reclaims), static_cast<unsigned long long>(counts.reclaimed >> 20u));
 }
 
 struct ImageMemoEntry {
@@ -2195,7 +2198,17 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (entry.bytes.size() > SnapshotCompareBytes && (entry.generation != 0 || entry.untracked[0] != 0)) parkSnapshot(cache, entry.bytes);
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
     }
-    const auto budget = sampledBudget(context, cache);
+    auto budget = sampledBudget(context, cache);
+    if (cache.bytes + entry.accounted > budget && context.bufferPool != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoSampledPoolReclaim)) {
+        const auto reclaimed = context.bufferPool->ReclaimIdleDevice(cache.bytes + entry.accounted - budget, std::chrono::steady_clock::now());
+        if (reclaimed != 0) {
+            ++cache.counts.reclaims;
+            cache.counts.reclaimed += reclaimed;
+            cache.poolReclaimed += reclaimed;
+            cache.budgetRead = {};
+            budget = sampledBudget(context, cache);
+        }
+    }
     auto texture = entry.texture;
     const auto madeRecord = [&] {
         LookupRecord record{texture.get(), resource, guestBytes, *keys, generation, source.get()};
@@ -3007,6 +3020,7 @@ TextureCacheUse TextureCacheUsage() {
         use.snapshotBytes = held.copyBytes;
         use.digestEntries = held.digestEntries;
         use.digestBytes = held.digestBytes;
+        use.poolReclaimedBytes = sampled.poolReclaimed;
     }
     use.storageBytes = storageCacheBytes();
     return use;

@@ -1243,6 +1243,18 @@ void IdleReclaimPreservesWorkingSet() {
         }
         Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "unsupported-heap reclaim leaked an allocation");
     }
+    mock = MockDevice{};
+    {
+        auto context = reclaimContext();
+        context.memory.memoryHeaps[1] = {256 * MiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        { DeviceBuffer buffer(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); }
+        auto& pool = *context.bufferPool;
+        const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+        Expect(pool.ReclaimIdleDevice(4 * MiB, start) == 0, "the first pressure observation beside a small second device-local heap reclaimed a buffer");
+        Expect(pool.ReclaimIdleDevice(4 * MiB, start + std::chrono::seconds(1)) == 2 * MiB, "reclaim kept an idle buffer of the largest device-local heap because a small second heap is device-local too");
+        Expect(mock.liveBytes == 0, "reclaim did not return the idle buffer of the largest device-local heap to the device");
+    }
+    Expect(mock.liveBuffers.empty(), "largest-heap reclaim leaked a buffer");
 }
 
 void SuccessfulAllocationKeepsPool() {

@@ -568,7 +568,13 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
 VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
     if (bytes == 0) return 0;
     const auto heaps = std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
-    if (std::count_if(memoryProperties.memoryHeaps, memoryProperties.memoryHeaps + heaps, [](const auto& heap) { return (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0; }) != 1) return 0;
+    std::optional<std::uint32_t> largest;
+    for (std::uint32_t heap = 0; heap < heaps; ++heap) {
+        if ((memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && (!largest || memoryProperties.memoryHeaps[heap].size > memoryProperties.memoryHeaps[*largest].size)) largest = heap;
+    }
+    if (!largest) return 0;
+    const auto types = std::min<std::uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    const auto inLargest = [&](const BufferAllocation& allocation) { return allocation.memoryType < types && memoryProperties.memoryTypes[allocation.memoryType].heapIndex == *largest; };
     std::vector<BufferAllocation> evicted;
     {
         std::lock_guard lock(mutex);
@@ -590,7 +596,7 @@ VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::stea
             for (auto it = deviceTier.free.begin(); it != deviceTier.free.end(); ++it) {
                 if (it->second.empty()) continue;
                 const auto& slot = it->second.front();
-                if (slot.allocation.buffer == VK_NULL_HANDLE || slot.allocation.slab || slot.allocation.hostPlaced || slot.lastUse > reclaimBefore) continue;
+                if (slot.allocation.buffer == VK_NULL_HANDLE || slot.allocation.slab || slot.allocation.hostPlaced || slot.lastUse > reclaimBefore || !inLargest(slot.allocation)) continue;
                 if (oldest == deviceTier.free.end() || slot.lastUse < oldest->second.front().lastUse) oldest = it;
             }
             if (oldest == deviceTier.free.end()) {
@@ -611,7 +617,7 @@ VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::stea
     VkDeviceSize released = 0;
     for (const auto& allocation : evicted) released += destroy(allocation);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released for %llu bytes of storage-cache pressure\n", static_cast<unsigned long long>(released), static_cast<unsigned long long>(bytes));
+    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released for %llu bytes of texture-cache pressure\n", static_cast<unsigned long long>(released), static_cast<unsigned long long>(bytes));
     return released;
 }
 

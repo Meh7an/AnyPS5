@@ -49,6 +49,7 @@ enum class RuntimeSwitch : std::size_t {
     NoDccViewProof,
     NoPendingDemote,
     NoTableStateRefresh,
+    NoSampledPoolReclaim,
     Count,
 };
 

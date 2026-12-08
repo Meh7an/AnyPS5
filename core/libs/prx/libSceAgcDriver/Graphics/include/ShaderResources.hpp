@@ -77,6 +77,7 @@ struct TextureCacheUse {
     std::uint64_t snapshotBytes = 0;
     std::size_t digestEntries = 0;
     std::uint64_t digestBytes = 0;
+    std::uint64_t poolReclaimedBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
