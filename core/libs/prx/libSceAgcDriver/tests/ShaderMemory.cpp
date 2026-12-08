@@ -5197,6 +5197,48 @@ void verifyTableDecodeMemoGuestMode() {
     std::cout << "table decode memo guest mode passed\n";
 }
 
+void verifyTableDecodeMemoShared() {
+    using namespace ShaderRecompiler;
+    const GuestShaderMode rdna(false);
+    const auto shader = [](bool depthCompare, std::uint32_t source, std::uint32_t firstUsePc) {
+        ImageResource image;
+        image.resourceClass = ImageResourceClass::Sampled;
+        image.dimension = RdnaImageDimension::Dim2D;
+        image.numericClass = IrTextureNumericClass::Float;
+        image.read = true;
+        image.depthCompare = depthCompare;
+        image.source = source;
+        image.firstUsePc = firstUsePc;
+        image.table = 0u;
+        image.tableOperation = TableOperation::Supported;
+        ShaderInfo info;
+        info.images.push_back(image);
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        return info;
+    };
+    const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), static_cast<std::uint32_t>(ImageType::Color1D)), 8u, 0xffu};
+    ImageTableColumnSnapshot column;
+    column.base = 0x200000u;
+    column.size = 32u;
+    column.records = 1u;
+    column.keys = 1u;
+    column.codes = SharedValues<std::uint32_t>({0u});
+    column.words = SharedValues<DescriptorValue>({words});
+    column.resourceViews.push_back({0u, SharedValues<DescriptorValue>({words}), {}});
+    ResourceSnapshot snapshot;
+    snapshot.tables.tables.push_back(column);
+    const auto compare = shader(true, 0u, 0x100u);
+    const auto moved = shader(true, 3u, 0x480u);
+    const auto plain = shader(false, 0u, 0x100u);
+    const auto fresh = [&](const ShaderInfo& info) { return ResourceMaterializer::ResolveImageTables(info, snapshot); };
+    require(fresh(compare) != fresh(plain), "shared decode memo: the fixture does not tell a depth comparison from a plain sample");
+    require(ResourceMaterializer::ResolveImageTables(compare, snapshot, 0x636f6d7061726531ull) == fresh(compare), "shared decode memo: the first resolution differs from a fresh one");
+    require(ResourceMaterializer::ResolveImageTables(moved, snapshot, 0x6d6f766564000002ull) == fresh(moved), "shared decode memo: an equal image view at another source and pc resolved differently");
+    require(ResourceMaterializer::ResolveImageTables(plain, snapshot, 0x706c61696e000003ull) == fresh(plain), "shared decode memo: an image that differs in a decode field took another shader's decode");
+    require(ResourceMaterializer::ResolveImageTables(compare, snapshot, 0x636f6d7061726531ull) == fresh(compare), "shared decode memo: a repeated resolution differs from a fresh one");
+    std::cout << "table decode memo shared passed\n";
+}
+
 void verifyTableDecodeReasons() {
     using namespace ShaderRecompiler;
     ImageResource image;
@@ -14195,6 +14237,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-shared") {
+            verifyTableDecodeMemoShared();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {

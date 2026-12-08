@@ -1977,7 +1977,7 @@ void materializeSrtGuards(const IrResourcePlan& plan, ResourceSnapshot& snapshot
 }
 
 struct DecodeMemoKey {
-    std::uint64_t artifact = 0;
+    std::uint64_t scope = 0;
     std::uint32_t resource = 0;
     std::array<std::uint32_t, 8> words{};
     bool gcn = false;
@@ -1992,7 +1992,7 @@ struct DecodeMemoHash {
             hash ^= value;
             hash *= 0x100000001b3ull;
         };
-        mix(key.artifact);
+        mix(key.scope);
         mix(key.resource);
         mix(key.gcn ? 1u : 0u);
         for (const auto word : key.words) mix(word);
@@ -2017,9 +2017,9 @@ constexpr std::uint32_t DecodeFailed = 0x80000000u;
 
 RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn, bool describe);
 
-std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t memoKey, std::uint32_t resource, bool gcn) {
-    DecodeMemoKey key{memoKey, resource, words.dwords, gcn};
-    if (memoKey != 0u) {
+std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t scope, std::uint32_t resource, bool gcn) {
+    DecodeMemoKey key{scope, resource, words.dwords, gcn};
+    if (scope != 0u) {
         auto& memo = decodeMemo(key);
         std::lock_guard lock(memo.mutex);
         if (const auto found = memo.entries.find(key); found != memo.entries.end()) {
@@ -2027,10 +2027,10 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
             return found->second;
         }
     }
-    if (memoKey != 0u && MaterializeProfiled()) tableCounters().decodeMisses.fetch_add(1, std::memory_order_relaxed);
+    if (scope != 0u && MaterializeProfiled()) tableCounters().decodeMisses.fetch_add(1, std::memory_order_relaxed);
     const auto match = tryRuntimeImageMode(image, words, modes, gcn, false);
     const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
-    if (memoKey != 0u) {
+    if (scope != 0u) {
         auto& memo = decodeMemo(key);
         std::lock_guard lock(memo.mutex);
         if (memo.entries.size() >= DecodeMemoEntries) memo.entries.clear();
@@ -2060,6 +2060,11 @@ bool TableResolutionReuse() {
 bool VerifyTableResolutionReuse() {
     static const bool verify = std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr;
     return verify;
+}
+
+bool SharedDecodeMemo() {
+    static const bool enabled = std::getenv("APS5_NO_SHARED_DECODE_MEMO") == nullptr;
+    return enabled;
 }
 
 struct TableImageInput {
@@ -2135,6 +2140,38 @@ void mixResolutionView(Mix& mix, const ImageResource& image) {
     std::uint32_t bit = 8u;
     for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
     mix(flags);
+}
+
+struct DecodeClassKey {
+    ImageResource image;
+    std::vector<ImageResource> modes;
+
+    bool operator==(const DecodeClassKey& other) const = default;
+};
+
+struct DecodeClassHash {
+    std::size_t operator()(const DecodeClassKey& key) const {
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        const auto mix = [&](std::uint64_t value) {
+            hash ^= value;
+            hash *= 0x100000001b3ull;
+        };
+        mixResolutionView(mix, key.image);
+        mix(key.modes.size());
+        for (const auto& mode : key.modes) mixResolutionView(mix, mode);
+        return static_cast<std::size_t>(hash);
+    }
+};
+
+std::uint64_t decodeClass(const ImageResource& image, std::span<const ImageResource> modes) {
+    DecodeClassKey key{resolutionView(image), {}};
+    key.modes.reserve(modes.size());
+    for (const auto& mode : modes) key.modes.push_back(resolutionView(mode));
+    static std::mutex mutex;
+    static std::unordered_map<DecodeClassKey, std::uint64_t, DecodeClassHash> classes;
+    std::lock_guard lock(mutex);
+    const auto next = static_cast<std::uint64_t>(classes.size()) + 1u;
+    return classes.try_emplace(std::move(key), next).first->second;
 }
 
 std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& reducing, bool gcn) {
@@ -2323,6 +2360,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
+    const bool sharedDecode = memoKey != 0u && SharedDecodeMemo();
+    std::vector<std::uint64_t> decodeClasses(sharedDecode ? info.images.size() : 0u, 0u);
     const auto imageRecord = [&](std::uint32_t resource, const DescriptorValue& words) {
         const auto& image = info.images[resource];
         const auto& modes = info.runtimeImageModes[resource];
@@ -2334,7 +2373,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
             out.map.insert(out.map.end(), record.begin(), record.end());
             return offset;
         }
-        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, gcn);
+        if (sharedDecode && decodeClasses[resource] == 0u) decodeClasses[resource] = decodeClass(image, modes);
+        const auto decoded = sharedDecode ? decodeTableEntry(image, modes, words, decodeClasses[resource], 0u, gcn) : decodeTableEntry(image, modes, words, memoKey, resource, gcn);
         if ((decoded & DecodeFailed) != 0u) {
             record[Abi::ImageRecordFlags] = poison(resource, static_cast<PoisonReason>(decoded & ~DecodeFailed), &words);
         } else {
