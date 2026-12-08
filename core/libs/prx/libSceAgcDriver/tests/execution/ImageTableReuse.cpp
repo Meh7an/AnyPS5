@@ -892,6 +892,12 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     Expect(before, 3 - CpuWriteResolutions, CpuWriteResolutions, "a CPU write collected in a new epoch, then two dispatches");
 
     before = AgcDriver::Graphics::ImageTableReuses();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a table kept across a collect epoch move sampled the wrong entry");
+    const bool stateRefresh = std::getenv("APS5_NO_TABLE_STATE_REFRESH") == nullptr;
+    Expect(before, stateRefresh ? 1 : 0, stateRefresh ? 0 : 1, "a collect epoch move with no write to the table's memory");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
     SetRecord(block, 19, Moved);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto moved = Compile(device, block);
@@ -899,7 +905,7 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     Require(Dispatch(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original table sampled the moved record");
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: the moved table sampled the wrong entry when reused");
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: the original table sampled the wrong entry when reused");
-    Expect(before, 2, 2, "two tables that differ in one record");
+    Expect(before, stateRefresh ? 3 : 2, stateRefresh ? 1 : 2, "two tables that differ in one record");
     ExpectWrites(before, 0, 4, "two tables that differ in one record, alternating");
 
     SetOutput(block.Texels(13));

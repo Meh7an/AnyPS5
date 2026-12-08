@@ -224,6 +224,8 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
 }
 
 void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
+    const bool stateRefreshOff = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoTableStateRefresh);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableStateRefresh, true);
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, !skip);
     const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare") + (skip ? ", lookups skipped on a proof" : ", no skipped lookups");
@@ -281,6 +283,7 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Sample(device, changed, 43, block.Texels(43), "a table after two entries were written");
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableStateRefresh, stateRefreshOff);
 }
 
 

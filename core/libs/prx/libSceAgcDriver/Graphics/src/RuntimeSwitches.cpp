@@ -55,6 +55,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_VERIFY_TABLE_VIEWS",
     "APS5_NO_DCC_VIEW_PROOF",
     "APS5_NO_PENDING_DEMOTE",
+    "APS5_NO_TABLE_STATE_REFRESH",
 };
 
 struct SwitchValues {
@@ -98,6 +99,7 @@ struct SwitchValues {
             std::getenv("APS5_VERIFY_TABLE_VIEWS") != nullptr,
             std::getenv("APS5_NO_DCC_VIEW_PROOF") != nullptr,
             std::getenv("APS5_NO_PENDING_DEMOTE") != nullptr,
+            std::getenv("APS5_NO_TABLE_STATE_REFRESH") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

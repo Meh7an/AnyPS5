@@ -636,6 +636,10 @@ struct TableCounters {
     std::atomic<std::uint64_t> wipedBigTables{0};
     std::atomic<std::uint64_t> wipedEntries{0};
     std::array<std::atomic<std::uint64_t>, 4> wipedByPart{};
+    std::atomic<std::uint64_t> stateRefreshed{0};
+    std::array<std::atomic<std::uint64_t>, 4> stateRefreshedByPart{};
+    std::atomic<std::uint64_t> stateRefreshFailed{0};
+    std::atomic<std::uint64_t> stateRefreshDemoted{0};
     std::array<std::atomic<std::uint64_t>, 8> tableDistance{};
     std::array<std::atomic<std::uint64_t>, 8> tableDistanceEntries{};
     std::array<std::atomic<std::uint64_t>, 8> tableDistanceNoSlot{};
@@ -1289,7 +1293,7 @@ void reportTextureCounters() {
         for (std::size_t index = 0; index < TableKeptCount; ++index) keptBig += std::string(" ") + TableKeptNames[index] + " " + std::to_string(count(tables.keptBig[index])) + ";";
         AgcDriver::ProfilePrint_nid_no_patch("[tables] after a fresh resolve of a table of 1,024 or more entries:%s\n", keptBig.c_str());
         AgcDriver::ProfilePrint_nid_no_patch("[tables] tables remembered after their entries over pending results were set to live: %llu tables, %llu entries\n", count(tables.pendingDemotedTables), count(tables.pendingDemotedEntries));
-        AgcDriver::ProfilePrint_nid_no_patch("[tables] remembered tables dropped because the table state moved: %llu tables (%llu entries, %llu of 1,024 or more entries); by the state part that differed (a table counts once per part): epoch %llu, unwatch serial %llu, allocations %llu, depth surfaces %llu\n", count(tables.wipedTables), count(tables.wipedEntries), count(tables.wipedBigTables), count(tables.wipedByPart[0]), count(tables.wipedByPart[1]), count(tables.wipedByPart[2]), count(tables.wipedByPart[3]));
+        AgcDriver::ProfilePrint_nid_no_patch("[tables] remembered tables dropped because the table state moved: %llu tables (%llu entries, %llu of 1,024 or more entries); by the state part that differed (a table counts once per part): epoch %llu, unwatch serial %llu, allocations %llu, depth surfaces %llu; kept across a state move and collected again: %llu tables (by part: epoch %llu, unwatch serial %llu, allocations %llu, depth surfaces %llu; %llu entries over depth surfaces set live), %llu dropped because a range could not be collected\n", count(tables.wipedTables), count(tables.wipedEntries), count(tables.wipedBigTables), count(tables.wipedByPart[0]), count(tables.wipedByPart[1]), count(tables.wipedByPart[2]), count(tables.wipedByPart[3]), count(tables.stateRefreshed), count(tables.stateRefreshedByPart[0]), count(tables.stateRefreshedByPart[1]), count(tables.stateRefreshedByPart[2]), count(tables.stateRefreshedByPart[3]), count(tables.stateRefreshDemoted), count(tables.stateRefreshFailed));
     }
     {
         std::string refused;
@@ -3682,6 +3686,7 @@ struct ReusedTable {
     std::uint64_t viewPendingSerial = 0;
     std::uint64_t viewImports = 0;
     std::size_t views = 0;
+    bool viewRecheck = false;
 };
 
 constexpr std::size_t DefaultReusedTableCount = 4;
@@ -3709,6 +3714,65 @@ std::uint32_t TableStateDifferences(const TableState& left, const TableState& ri
     return (left.epoch != right.epoch ? 1u : 0u) | (left.unwatched != right.unwatched ? 2u : 0u) | (left.allocations != right.allocations ? 4u : 0u) | (left.depthSurfaces != right.depthSurfaces ? 8u : 0u);
 }
 
+constexpr std::size_t DemotionFailed = std::numeric_limits<std::size_t>::max();
+
+std::size_t DemoteDepthEntries(ReusedTable& table) {
+    if (table.queryElements.size() != table.ranges.size() || table.queries.size() != table.ranges.size()) return DemotionFailed;
+    std::size_t out = 0;
+    std::size_t demoted = 0;
+    for (std::size_t index = 0; index < table.ranges.size(); ++index) {
+        auto& element = table.elements[table.queryElements[index]];
+        if (DepthSurfaceOverlaps(table.device, element.resource.baseAddress, element.guestBytes)) {
+            const bool firstLayer = element.firstLayer;
+            element = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
+            ++demoted;
+            continue;
+        }
+        table.ranges[out] = table.ranges[index];
+        table.queries[out] = table.queries[index];
+        table.queryElements[out] = table.queryElements[index];
+        ++out;
+    }
+    table.ranges.resize(out);
+    table.queries.resize(out);
+    table.queryElements.resize(out);
+    return demoted;
+}
+
+bool RefreshTableState(ReusedTable& table, const TableState& state) {
+    const auto parts = TableStateDifferences(table.state, state);
+    std::size_t demoted = 0;
+    if ((parts & 8u) != 0u) {
+        demoted = DemoteDepthEntries(table);
+        if (demoted == DemotionFailed) return false;
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    spans.reserve(table.queries.size());
+    for (const auto& query : table.queries) spans.emplace_back(query.address, query.address + query.bytes);
+    std::sort(spans.begin(), spans.end());
+    std::size_t merged = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        if (merged != 0 && spans[index].first <= spans[merged - 1].second) {
+            spans[merged - 1].second = std::max(spans[merged - 1].second, spans[index].second);
+        } else {
+            spans[merged++] = spans[index];
+        }
+    }
+    spans.resize(merged);
+    for (const auto& [begin, end] : spans) {
+        if (GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) return false;
+    }
+    if (demoted != 0) {
+        table.cachedEntries.clear();
+        table.cachedErasures = std::numeric_limits<std::uint64_t>::max();
+        table.replayable = false;
+        if (TextureCountersReported()) TableCounts().stateRefreshDemoted.fetch_add(demoted, std::memory_order_relaxed);
+    }
+    if (table.views != 0) table.viewRecheck = true;
+    table.state = state;
+    return true;
+}
+
 ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state, std::uint32_t* differences = nullptr) {
     if (state.epoch == 0) return nullptr;
     auto& tables = ReusedTables();
@@ -3719,9 +3783,10 @@ ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::Descriptor
             break;
         }
     }
+    const bool refresh = !RuntimeSwitches::Set(RuntimeSwitch::NoTableStateRefresh);
     const bool counted = TextureCountersReported();
     std::erase_if(tables, [&](const ReusedTable& table) {
-        if (table.state == state) return false;
+        if (table.state == state || refresh) return false;
         if (counted) {
             auto& wipes = TableCounts();
             const auto entries = table.words.size() / 8u;
@@ -3735,8 +3800,23 @@ ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::Descriptor
         }
         return true;
     });
-    for (auto& table : tables) {
-        if (SameTable(table, device, binding)) return &table;
+    for (auto it = tables.begin(); it != tables.end(); ++it) {
+        if (!SameTable(*it, device, binding)) continue;
+        if (it->state == state) return &*it;
+        const auto parts = TableStateDifferences(it->state, state);
+        if (RefreshTableState(*it, state)) {
+            if (counted) {
+                auto& refreshes = TableCounts();
+                refreshes.stateRefreshed.fetch_add(1, std::memory_order_relaxed);
+                for (std::size_t part = 0; part < refreshes.stateRefreshedByPart.size(); ++part) {
+                    if ((parts & (1u << part)) != 0u) refreshes.stateRefreshedByPart[part].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            return &*it;
+        }
+        if (counted) TableCounts().stateRefreshFailed.fetch_add(1, std::memory_order_relaxed);
+        tables.erase(it);
+        return nullptr;
     }
     return nullptr;
 }
@@ -8851,7 +8931,7 @@ void ShaderResources::resolveImageTables() {
             const auto releasedSerial = DepthSurfacesReleased();
             const bool serialsHeld = reused->claimSerial == claimSerial && reused->releasedSerial == releasedSerial;
             std::vector<std::shared_ptr<Texture>> proved;
-            if (serialsHeld && reused->views != 0 && !RuntimeSwitches::Set(RuntimeSwitch::NoTableViewProof) && reused->viewImports == HostImportSetGeneration()) {
+            if (serialsHeld && reused->views != 0 && !reused->viewRecheck && !RuntimeSwitches::Set(RuntimeSwitch::NoTableViewProof) && reused->viewImports == HostImportSetGeneration()) {
                 const TableClock clock(account, TablePhase::Skip);
                 proved.assign(binding.count, nullptr);
                 ProveTableViews(context, *reused, proved);
@@ -8976,6 +9056,7 @@ void ShaderResources::resolveImageTables() {
                 reused->samplers = samplerKey;
                 reused->replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
             }
+            reused->viewRecheck = false;
             (replay ? counters.tablesReplayed : counters.tablesReused).fetch_add(1, std::memory_order_relaxed);
             traceVram(replay ? "replayed" : "reused");
             continue;
