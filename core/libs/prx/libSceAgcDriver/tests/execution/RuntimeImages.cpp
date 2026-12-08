@@ -16,6 +16,9 @@ alignas(256) std::array<std::uint32_t, 64> output{};
 constexpr std::array<std::uint32_t, 10> code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf09c0108u, 0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
 
 void Run(AgcDriver::VulkanDevice& device) {
+    const auto target = device.Target();
+    const bool runtimeState = target.registrationModules && target.runtimeImageState;
+    std::array<ShaderRecompiler::PipelineIdentity, 2> identities{};
     ShaderRecompiler::CompiledShaderArtifact first;
     const std::array formats{20u, 21u, 22u, 34u};
     for (std::uint32_t iteration = 0u; iteration < 17u; ++iteration) {
@@ -37,6 +40,11 @@ void Run(AgcDriver::VulkanDevice& device) {
         const auto shader = ShaderRecompiler::Recompile(request);
         if (first.variantId == 0u) first = shader;
         else Require(shader.cacheHit && shader.variantId == first.variantId, "T#/S# changed the compiled artifact");
+        if (runtimeState) {
+            auto& identity = identities[clamped ? 1u : 0u];
+            if (identity.Empty()) identity = shader.Identity();
+            else Require(shader.Identity() == identity, "with APS5_RUNTIME_IMAGE_STATE another image format or swizzle built another pipeline: iteration=" + std::to_string(iteration));
+        }
         device.Dispatch(shader, 1u, 1u, 1u);
         device.WaitIdle();
         const auto pixel = clamped ? 31u : 8u;
@@ -52,6 +60,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     };
     const std::array cases{Case{22u, 0x3acu, 0x3f800000u}, Case{20u, 0x3acu, 1u}, Case{56u, 0xfacu, 0u}, Case{22u, 0x1acu, 0u}, Case{22u, 0x3acu, 0x3f800000u}};
     std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
+    ShaderRecompiler::PipelineIdentity alphaIdentity{};
     for (const auto& test : cases) {
         auto& texels = textures.front();
         texels.fill(0x00102030u);
@@ -69,6 +78,10 @@ void Run(AgcDriver::VulkanDevice& device) {
         runtime.shaderBase = request.shader.codeAddress;
         const auto captured = invocation->Capture(runtime);
         const auto shader = invocation->Materialize(*captured);
+        if (runtimeState) {
+            if (alphaIdentity.Empty()) alphaIdentity = shader->Identity();
+            else Require(shader->Identity() == alphaIdentity, "with APS5_RUNTIME_IMAGE_STATE another constant alpha view built another pipeline: format=" + std::to_string(test.format));
+        }
         device.Dispatch(*shader, 1u, 1u, 1u);
         device.WaitIdle();
         for (std::uint32_t lane = 0u; lane < 32u; ++lane) Require(output[lane] == test.expected, "prepared constant alpha result is stale or has the wrong numeric type");

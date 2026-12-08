@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/RecordCodec.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -109,10 +110,42 @@ Key Combined(const Key& part, const Key& context) {
     return key;
 }
 
+bool optimizesLinks(const Context& context) {
+    static const bool backgroundLinking = std::getenv("APS5_NO_PIPELINE_LTO") == nullptr;
+    return backgroundLinking && context.pipelineLinkTimeOptimization;
+}
+
+VkPipelineRenderingCreateInfoKHR shaderPartRendering(const VkPipelineRenderingCreateInfoKHR& rendering, bool narrow) {
+    VkPipelineRenderingCreateInfoKHR shaderRendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
+    shaderRendering.viewMask = rendering.viewMask;
+    shaderRendering.depthAttachmentFormat = narrow ? VK_FORMAT_UNDEFINED : rendering.depthAttachmentFormat;
+    shaderRendering.stencilAttachmentFormat = narrow ? VK_FORMAT_UNDEFINED : rendering.stencilAttachmentFormat;
+    return shaderRendering;
+}
+
+std::array<Key, 4> partCacheKeys(const PipelineLibraryKeys& keys, const VkPipelineRenderingCreateInfoKHR& shaderRendering, bool optimize) {
+    const std::array<std::uint32_t, 3> attachments{shaderRendering.viewMask, static_cast<std::uint32_t>(shaderRendering.depthAttachmentFormat), static_cast<std::uint32_t>(shaderRendering.stencilAttachmentFormat)};
+    const auto attachmentBytes = std::as_bytes(std::span(attachments));
+    const Key attachmentKey(attachmentBytes.begin(), attachmentBytes.end());
+    const std::array<const Key*, 4> partKeys{&keys.vertexInput, &keys.preRasterization, &keys.fragmentShader, &keys.fragmentOutput};
+    const std::array<Key, 4> contextKeys{Key{}, Combined(keys.preRasterizationLayout, attachmentKey), Combined(keys.fragmentLayout, attachmentKey), keys.renderPass};
+    std::array<Key, 4> result;
+    for (std::size_t part = 0; part < result.size(); ++part) {
+        result[part] = Combined(*partKeys[part], contextKeys[part]);
+        result[part].push_back(static_cast<std::byte>(optimize));
+    }
+    return result;
+}
+
 }
 
 std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
     return dynamicStates;
+}
+
+std::array<std::uint64_t, 2> PipelineLibraryShaderPartDigests(const Context& context, const VkPipelineRenderingCreateInfoKHR& rendering, const PipelineLibraryKeys& keys) {
+    const auto parts = partCacheKeys(keys, shaderPartRendering(rendering, keys.narrow), optimizesLinks(context));
+    return {Precompile::Fnv1a(std::span<const std::byte>(parts[1])), Precompile::Fnv1a(std::span<const std::byte>(parts[2]))};
 }
 
 VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, std::shared_ptr<OptimizedPipeline>* optimized, bool partsOnly, std::span<VkShaderModule> modules) {
@@ -170,28 +203,16 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
     };
-    const std::array<const Key*, 4> partKeys{&keys.vertexInput, &keys.preRasterization, &keys.fragmentShader, &keys.fragmentOutput};
-    const Key none;
-    VkPipelineRenderingCreateInfoKHR shaderRendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
-    shaderRendering.viewMask = rendering.viewMask;
-    shaderRendering.depthAttachmentFormat = keys.narrow ? VK_FORMAT_UNDEFINED : rendering.depthAttachmentFormat;
-    shaderRendering.stencilAttachmentFormat = keys.narrow ? VK_FORMAT_UNDEFINED : rendering.stencilAttachmentFormat;
-    const std::array<std::uint32_t, 3> attachments{shaderRendering.viewMask, static_cast<std::uint32_t>(shaderRendering.depthAttachmentFormat), static_cast<std::uint32_t>(shaderRendering.stencilAttachmentFormat)};
-    const auto attachmentBytes = std::as_bytes(std::span(attachments));
-    const Key attachmentKey(attachmentBytes.begin(), attachmentBytes.end());
-    const auto preRasterizationContext = Combined(keys.preRasterizationLayout, attachmentKey);
-    const auto fragmentContext = Combined(keys.fragmentLayout, attachmentKey);
-    const std::array<const Key*, 4> contextKeys{&none, &preRasterizationContext, &fragmentContext, &keys.renderPass};
+    auto shaderRendering = shaderPartRendering(rendering, keys.narrow);
     VkPipelineDepthStencilStateCreateInfo dynamicDepth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    static const bool backgroundLinking = std::getenv("APS5_NO_PIPELINE_LTO") == nullptr;
-    const bool optimize = backgroundLinking && context.pipelineLinkTimeOptimization;
+    const bool optimize = optimizesLinks(context);
+    const auto cacheKeys = partCacheKeys(keys, shaderRendering, optimize);
     std::vector<VkDynamicState> nonRasterDynamicStates;
     std::optional<VkPipelineDynamicStateCreateInfo> nonRasterDynamic;
     std::vector<VkPipeline> libraries;
     for (std::size_t part = 0; part < flags.size(); ++part) {
         if (part == 0 && mesh) continue;
-        auto key = Combined(*partKeys[part], *contextKeys[part]);
-        key.push_back(static_cast<std::byte>(optimize));
+        const auto& key = cacheKeys[part];
         auto& cache = device.parts[part];
         if (const auto found = cache.find(key); found != cache.end()) {
             libraries.push_back(found->second);

@@ -886,6 +886,33 @@ void UndecodableModuleIsNotExpanded() {
     Require(grown < ClaimedBytes / 2u, "loading a module record whose 64-byte frame claims a 1 GiB module raised the peak resident memory by " + std::to_string(grown >> 20u) + " MiB");
 }
 
+void IdlePipelineReleaseTests(bool released) {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the idle pipeline release test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    const auto dispatch = [&](std::uint32_t salt) {
+        const auto code = ComputeCode(salt);
+        const auto result = CompileCompute(*device, code, words, 32);
+        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+    };
+    dispatch(1);
+    dispatch(2);
+    for (std::uint32_t repeat = 0; repeat < 8; ++repeat) dispatch(3);
+    const auto created = device->ComputePipelinesCreated();
+    Require(created == 3, "three programs built " + std::to_string(created) + " compute pipelines");
+    dispatch(3);
+    Require(device->ComputePipelinesCreated() == created, "a pipeline dispatched a moment ago was built again");
+    dispatch(1);
+    const auto expected = created + (released ? 1u : 0u);
+    Require(device->ComputePipelinesCreated() == expected, std::string("a program idle for eight dispatches ") + (released ? "was not released: it kept its pipeline" : "lost its pipeline although nothing releases") + " (" + std::to_string(device->ComputePipelinesCreated()) + " built, " + std::to_string(expected) + " expected)");
+    dispatch(3);
+    Require(device->ComputePipelinesCreated() == expected, "the pipeline in constant use was released");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -912,6 +939,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 3 && std::string(argv[1]) == "--release-idle") {
+            IdlePipelineReleaseTests(std::string(argv[2]) == "released");
+            std::puts("idle compute pipeline release passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {

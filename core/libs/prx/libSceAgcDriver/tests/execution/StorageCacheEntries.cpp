@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -116,11 +118,45 @@ void InUse(AgcDriver::VulkanDevice& device, std::uint64_t base, bool budget) {
 
 }
 
+void PendingRangeLog() {
+    constexpr std::uint64_t Base = 0x100000;
+    constexpr std::uint64_t Size = 0x10000;
+    const auto start = StorageTexture::PendingSerial();
+    Require(StorageTexture::PendingUnchangedOver(start, Base, Size), "pending ranges: an unmoved serial did not read as unchanged");
+    StorageTexture::BumpPendingSerial(Base, Size);
+    Require(StorageTexture::PendingSerial() == start + 1u, "pending ranges: a ranged move did not advance the serial by one");
+    Require(StorageTexture::PendingUnchangedOver(start, Base + 0x100000, 0x1000), "pending ranges: a move far from the range changed it");
+    Require(StorageTexture::PendingUnchangedOver(start, Base + Size, 0x1000), "pending ranges: a move ending where the range starts changed it");
+    Require(StorageTexture::PendingUnchangedOver(start, Base - 0x1000, 0x1000), "pending ranges: a move starting where the range ends changed it");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + 0x8000, 0x1000), "pending ranges: a move inside the range left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base - 0x1000, 0x2000), "pending ranges: a move overlapping the range start left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + Size - 1u, 0x4000), "pending ranges: a move overlapping the range end left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base - 0x100000, 0x400000), "pending ranges: a move inside a larger range left it unchanged");
+    const auto afterRanged = StorageTexture::PendingSerial();
+    StorageTexture::BumpPendingSerial();
+    Require(!StorageTexture::PendingUnchangedOver(afterRanged, Base + 0x100000, 0x1000), "pending ranges: an unranged move left a range unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + 0x100000, 0x1000), "pending ranges: an unranged move was forgotten by an older reader");
+    const auto afterUnranged = StorageTexture::PendingSerial();
+    Require(StorageTexture::PendingUnchangedOver(afterUnranged, Base, Size), "pending ranges: the serial just read did not read as unchanged");
+    for (std::uint64_t move = 0; move < 5000u; ++move) StorageTexture::BumpPendingSerial(Base + 0x200000, 0x1000);
+    Require(!StorageTexture::PendingUnchangedOver(afterUnranged, Base, Size), "pending ranges: a record shorter than the distance read as unchanged");
+    const auto recent = StorageTexture::PendingSerial() - 8u;
+    Require(StorageTexture::PendingUnchangedOver(recent, Base, Size), "pending ranges: recent moves away from the range changed it");
+    Require(!StorageTexture::PendingUnchangedOver(recent, Base + 0x200000, 0x1000), "pending ranges: recent moves inside the range left it unchanged");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
+        if (mode == "--pending-ranges") {
+            PendingRangeLog();
+            std::puts("pending range log tests passed");
+            return 0;
+        }
         const bool unlimited = mode == "--unlimited";
-        const bool profile = mode == "--profile";
+        const bool churn = mode == "--churn";
+        const bool churnOther = mode == "--churn-other";
+        const bool profile = churn || churnOther || mode == "--profile";
         const bool inUseBudget = mode == "--in-use-budget";
         const bool inUse = inUseBudget || mode == "--in-use";
         const std::string limit = unlimited ? "no entry limit" : "a limit of " + std::to_string(Entries) + " entries";
@@ -156,6 +192,27 @@ int main(int argc, char** argv) {
         }
         try {
             std::vector<std::weak_ptr<StorageTexture>> images(Surfaces);
+            if (churnOther) {
+                for (std::uint32_t surface = 0; surface < Entries; ++surface) {
+                    images[surface] = Store(*device, base, surface, stride, false);
+                    Require(!images[surface].expired(), "surface " + std::to_string(surface) + " has no cached storage image");
+                }
+                StorageTexture::FlushPending(base, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+                device->WaitIdle();
+                auto context = device->graphicsContext();
+                AgcDriver::Graphics::TextureDetiler detiler(context);
+                context.detiler = &detiler;
+                const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(base + Entries * stride));
+                const auto made = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+                Require(made != nullptr, "the storage image of a surface no shader wrote was not made");
+                Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == made, "the storage image of a surface no shader wrote was made again while cached");
+                std::this_thread::sleep_for(std::chrono::milliseconds(10500));
+                StorageTexture::FlushPending(base + stride, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+                device->WaitIdle();
+                release();
+                std::puts("storage cache churn call path counter tests passed");
+                return 0;
+            }
             for (std::uint32_t surface = 0; surface < Entries; ++surface) {
                 images[surface] = Store(*device, base, surface, stride, !profile);
                 Require(!images[surface].expired(), "surface " + std::to_string(surface) + " has no cached storage image");
@@ -170,6 +227,12 @@ int main(int argc, char** argv) {
                 Require(cached == (unlimited || surface >= Surfaces - Entries), "surface " + std::to_string(surface) + (cached ? " is still cached" : " was evicted") + " after " + std::to_string(Surfaces) + " small surfaces under " + limit + " and a 1024 MiB budget");
                 Require(cached == !images[surface].expired(), "surface " + std::to_string(surface) + (cached ? " is cached but its weak image expired" : " was evicted but its image is still alive"));
             }
+            if (churn) {
+                for (std::uint32_t surface = 0; surface < Entries / 2u; ++surface) {
+                    images[surface] = Store(*device, base, surface, stride, false);
+                    Require(!images[surface].expired(), "surface " + std::to_string(surface) + " has no cached storage image after it was made again");
+                }
+            }
             if (profile) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10500));
                 StorageTexture::FlushPending(base + (Surfaces - 1u) * stride, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
@@ -180,7 +243,7 @@ int main(int argc, char** argv) {
             throw;
         }
         release();
-        std::puts(unlimited ? "storage cache without an entry limit tests passed" : profile ? "storage cache entry limit counter tests passed" : "storage cache entry limit tests passed");
+        std::puts(unlimited ? "storage cache without an entry limit tests passed" : churn ? "storage cache churn counter tests passed" : profile ? "storage cache entry limit counter tests passed" : "storage cache entry limit tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "storage cache entry limit test failed: " << error.what() << '\n';

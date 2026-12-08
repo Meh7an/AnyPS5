@@ -391,9 +391,30 @@ public:
     // See PendingSerial: a change of a surface's source outside the registry (a unit shadow
     // retile) moves it too.
     static void BumpPendingSerial();
+    // The same move, recorded with the guest range of the image whose pending state changed.
+    static void BumpPendingSerial(std::uint64_t address, std::uint64_t bytes);
+    // Whether every move of PendingSerial after `since` is recorded and none of them touched
+    // [address, address + bytes): a reader that consulted the registry at `since` and found the range
+    // unaffected finds it unaffected now. False when a move was unranged, the record no longer reaches
+    // back to `since`, or a move overlaps the range.
+    static bool PendingUnchangedOver(std::uint64_t since, std::uint64_t address, std::uint64_t bytes);
+    struct PendingMoveStats {
+        std::uint64_t ranged = 0;
+        std::uint64_t unranged = 0;
+        std::uint64_t queries = 0;
+        std::uint64_t overflow = 0;
+        std::uint64_t unrangedHit = 0;
+        std::uint64_t overlapHit = 0;
+        std::uint64_t missing = 0;
+        std::array<std::uint64_t, 4> distance{};
+    };
+    static PendingMoveStats PendingMoveStatistics();
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    // The same test per range, in one acquisition of the registry's mutex: mask[index] is set when
+    // the index-th range overlaps an image with results pending or being stored.
+    static bool PendingOverlapMask(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<bool>& mask);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);

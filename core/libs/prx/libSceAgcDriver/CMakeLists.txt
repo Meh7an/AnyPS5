@@ -340,7 +340,7 @@ foreach(agcPresentationStage IN ITEMS Vert Frag)
     )
     list(APPEND agcPresentationShaderHeaders ${agcPresentationShaderHeader})
 endforeach()
-foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-DTEXEL_FORMAT=r16ui" "R32;comp;-DTEXEL_FORMAT=r32ui" "RG32;comp;-DTEXEL_FORMAT=rg32ui" "RGBA32;comp;-DTEXEL_FORMAT=rgba32ui" "Vertex;vert;-DPLAIN=1" "Depth;frag;-DPLAIN=1" "StencilExport;frag;-DSTENCIL_EXPORT=1" "StencilBits;frag;-DSTENCIL_BITS=1")
+foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-DTEXEL_FORMAT=r16ui" "R32;comp;-DTEXEL_FORMAT=r32ui" "RG32;comp;-DTEXEL_FORMAT=rg32ui" "RGBA32;comp;-DTEXEL_FORMAT=rgba32ui" "Vertex;vert;-DPLAIN=1" "Depth;frag;-DPLAIN=1" "StencilExport;frag;-DSTENCIL_EXPORT=1" "StencilBits;frag;-DSTENCIL_BITS=1" "DepthSingle;frag;-DDEPTH_SINGLE=1" "StencilExportSingle;frag;-DSTENCIL_EXPORT_SINGLE=1" "StencilBitsSingle;frag;-DSTENCIL_BITS_SINGLE=1")
     list(GET agcSampleOrderVariant 0 agcSampleOrderName)
     list(GET agcSampleOrderVariant 1 agcSampleOrderExtension)
     list(GET agcSampleOrderVariant 2 agcSampleOrderDefine)
@@ -553,6 +553,19 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/GraphicsManifest.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/GraphicsRecording.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/GraphicsRecords.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/Identity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/Inventory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/InventoryRecording.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/InventoryWriter.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/Manifest.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/PipelineBinaries.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/PipelineServer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/RecordCodec.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/Store.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Precompile/src/StoreWriter.cpp
         ${agcSampleOrderShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}
@@ -1189,6 +1202,184 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
+
+set(agcPrecompileTranslationSources
+        tools/precompile/ChildProcess.cpp
+        tools/precompile/TranslationFiles.cpp
+        tools/precompile/Translator.cpp
+)
+set(agcPrecompileWorkerSources
+        tools/precompile/CompileWorker.cpp
+        tools/precompile/Heartbeat.cpp
+        tools/precompile/ModuleSlice.cpp
+)
+set(agcPrecompileSupervisorSources
+        tools/precompile/CompilePlan.cpp
+        tools/precompile/CompileState.cpp
+        tools/precompile/Supervisor.cpp
+)
+add_executable(agc_precompile EXCLUDE_FROM_ALL
+        tools/precompile/Main.cpp
+        tools/precompile/GraphicsCommand.cpp
+        tools/precompile/GraphicsManifestBuilder.cpp
+        tools/precompile/IdentityCommand.cpp
+        tools/precompile/InventoryCommand.cpp
+        tools/precompile/LogEvidence.cpp
+        tools/precompile/ManifestBuilder.cpp
+        tools/precompile/ManifestCommand.cpp
+        tools/precompile/TranslateCommand.cpp
+        tools/precompile/TranslateWorker.cpp
+        tools/precompile/WorkerCommand.cpp
+        tools/precompile/CompileCommand.cpp
+        ${agcPrecompileTranslationSources}
+        ${agcPrecompileWorkerSources}
+        ${agcPrecompileSupervisorSources}
+)
+target_include_directories(agc_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_include_directories(agc_precompile SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(agc_precompile PRIVATE shader_recompiler_agc_driver libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_precompile PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_precompile PRIVATE -municode)
+endif()
+configure_windows_unwind(agc_precompile)
+
+set(agcPrecompileInventorySources
+        Precompile/src/GraphicsRecords.cpp
+        Precompile/src/Inventory.cpp
+        Precompile/src/InventoryWriter.cpp
+        Precompile/src/RecordCodec.cpp
+)
+set(agcPrecompileManifestSources
+        ${agcPrecompileInventorySources}
+        Precompile/src/Manifest.cpp
+        tools/precompile/LogEvidence.cpp
+        tools/precompile/ManifestBuilder.cpp
+)
+add_test_executable(agc_precompile_inventory_tests EXCLUDE_FROM_ALL
+        tests/PrecompileInventory.cpp
+        ${agcPrecompileInventorySources}
+)
+add_test_executable(agc_precompile_manifest_tests EXCLUDE_FROM_ALL
+        tests/PrecompileManifest.cpp
+        ${agcPrecompileManifestSources}
+)
+add_test_executable(agc_precompile_graphics_tests EXCLUDE_FROM_ALL
+        tests/PrecompileGraphics.cpp
+        ${agcPrecompileInventorySources}
+        Precompile/src/GraphicsManifest.cpp
+        tools/precompile/GraphicsManifestBuilder.cpp
+)
+add_test_executable(agc_precompile_store_tests EXCLUDE_FROM_ALL
+        tests/PrecompileStore.cpp
+        Precompile/src/RecordCodec.cpp
+        Precompile/src/Store.cpp
+        Precompile/src/StoreWriter.cpp
+)
+add_test_executable(agc_precompile_translate_tests EXCLUDE_FROM_ALL
+        tests/PrecompileTranslate.cpp
+        ${agcPrecompileTranslationSources}
+)
+target_include_directories(agc_precompile_translate_tests PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_include_directories(agc_precompile_translate_tests SYSTEM PRIVATE
+        ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(agc_precompile_translate_tests PRIVATE
+        shader_recompiler_agc_driver libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_precompile_translate_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_precompile_translate_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_precompile_translate_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_precompile_translate COMMAND agc_precompile_translate_tests)
+    set_tests_properties(agc_precompile_translate PROPERTIES TIMEOUT 120)
+endif()
+add_test_executable(agc_precompile_worker_tests EXCLUDE_FROM_ALL
+        tests/PrecompileWorker.cpp
+        tools/precompile/WorkerCommand.cpp
+        ${agcPrecompileTranslationSources}
+        ${agcPrecompileWorkerSources}
+        ${agcPrecompileSupervisorSources}
+)
+target_include_directories(agc_precompile_worker_tests PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_include_directories(agc_precompile_worker_tests SYSTEM PRIVATE
+        ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(agc_precompile_worker_tests PRIVATE
+        shader_recompiler_agc_driver libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_precompile_worker_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_precompile_worker_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_precompile_worker_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_precompile_worker COMMAND agc_precompile_worker_tests)
+    set_tests_properties(agc_precompile_worker PROPERTIES TIMEOUT 120)
+endif()
+add_test_executable(agc_precompile_serve_tests EXCLUDE_FROM_ALL
+        tests/PrecompileServe.cpp
+        ${agcPrecompileTranslationSources}
+        ${agcPrecompileWorkerSources}
+)
+target_include_directories(agc_precompile_serve_tests PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_include_directories(agc_precompile_serve_tests SYSTEM PRIVATE
+        ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(agc_precompile_serve_tests PRIVATE
+        shader_recompiler_agc_driver libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_precompile_serve_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_precompile_serve_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_precompile_serve_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_precompile_serve COMMAND agc_precompile_serve_tests)
+    set_tests_properties(agc_precompile_serve PROPERTIES TIMEOUT 120)
+endif()
+add_test_executable(agc_precompile_supervisor_tests EXCLUDE_FROM_ALL
+        tests/PrecompileSupervisor.cpp
+        ${agcPrecompileSupervisorSources}
+        tools/precompile/ChildProcess.cpp
+        tools/precompile/Heartbeat.cpp
+        tools/precompile/ModuleSlice.cpp
+        Precompile/src/Manifest.cpp
+        Precompile/src/RecordCodec.cpp
+        Precompile/src/Store.cpp
+        Precompile/src/StoreWriter.cpp
+)
+target_include_directories(agc_precompile_supervisor_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+foreach(precompileTest inventory manifest graphics)
+    set(precompileTarget agc_precompile_${precompileTest}_tests)
+    target_include_directories(${precompileTarget} SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+    target_link_libraries(${precompileTarget} PRIVATE libzstd_static)
+endforeach()
+foreach(precompileTest inventory manifest graphics store supervisor)
+    set(precompileTarget agc_precompile_${precompileTest}_tests)
+    target_include_directories(${precompileTarget} PRIVATE ${LIBS_INCLUDE_DIR})
+    set_target_properties(${precompileTarget} PROPERTIES CXX_EXTENSIONS OFF)
+    configure_host_test_executable(${precompileTarget})
+    if(BUILD_TESTING)
+        set_target_properties(${precompileTarget} PROPERTIES EXCLUDE_FROM_ALL OFF)
+        add_test(NAME agc_precompile_${precompileTest} COMMAND ${precompileTarget})
+        set_tests_properties(agc_precompile_${precompileTest} PROPERTIES TIMEOUT 60)
+    endif()
+endforeach()
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC

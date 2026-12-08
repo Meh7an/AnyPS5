@@ -118,7 +118,8 @@ bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const bool stores = SpirvStoresThroughAddresses(spirv.Words());
+    const auto reading = spirv.Read();
+    const bool stores = SpirvStoresThroughAddresses(reading.words);
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
     return stores;
@@ -133,7 +134,8 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
         std::lock_guard lock(mutex);
         if (const auto found = known.find(key); found != known.end()) return found->second;
     }
-    const bool reportOnly = SpirvFaultReportOnly(spirv.Words(), set, binding);
+    const auto reading = spirv.Read();
+    const bool reportOnly = SpirvFaultReportOnly(reading.words, set, binding);
     std::lock_guard lock(mutex);
     known.emplace(key, reportOnly);
     return reportOnly;

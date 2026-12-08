@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ResultMemoSizing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
@@ -14,12 +15,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/InventoryRecording.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -259,6 +263,7 @@ void Driver::stop() {
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
     CloseRegistrationPreparation();
+    Precompile::CloseInventoryRecording();
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     Graphics::ReportHostImports();
@@ -286,6 +291,9 @@ Driver::Driver() {
         if (current) current->SavePipelineCache();
     });
     static_cast<void>(GuestMemory::TrackerGeneration());
+    if (const auto budget = ApplyResultMemoSizing(std::getenv("APS5_RESULT_MEMO_MB"), std::getenv("APS5_NO_RESULT_MEMO_SIZING"), ReadPhysicalMemoryBytes())) {
+        std::fprintf(stderr, "[driver] result memo budget %llu MiB: 1/%llu of physical memory, at least %llu MiB (APS5_RESULT_MEMO_MB sets it, APS5_NO_RESULT_MEMO_SIZING keeps the recompiler's default)\n", static_cast<unsigned long long>(*budget >> 20u), static_cast<unsigned long long>(ResultMemoPhysicalShare), static_cast<unsigned long long>(ResultMemoFloorBytes >> 20u));
+    }
     ShaderMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
     GuestMemory::SetWaitedMsProvider(&Graphics::Recorder::ThreadWaitedMs);
     try {

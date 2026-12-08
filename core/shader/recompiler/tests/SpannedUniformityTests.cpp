@@ -36,6 +36,12 @@ enum Id : std::uint32_t {
     PrivatePointer,
     Parity,
     Selector,
+    One,
+    BufferArrayType,
+    BufferArrayPointer,
+    Buffers,
+    BuffersAlias,
+    CoherentBuffers,
     First = 100u,
 };
 
@@ -69,6 +75,15 @@ public:
         emit(spv::OpVariable, {StoragePointer, Snapshot, spv::StorageClassStorageBuffer});
         emit(spv::OpDecorate, {Snapshot, spv::DecorationNonWritable});
         emit(spv::OpVariable, {StoragePointer, Writable, spv::StorageClassStorageBuffer});
+        emit(spv::OpConstant, {Uint, One, 1u});
+        emit(spv::OpTypeArray, {BufferArrayType, Uint, Three});
+        emit(spv::OpTypePointer, {BufferArrayPointer, spv::StorageClassStorageBuffer, BufferArrayType});
+        for (const auto variable : {Buffers, BuffersAlias, CoherentBuffers}) {
+            emit(spv::OpDecorate, {variable, spv::DecorationDescriptorSet, 0u});
+            emit(spv::OpDecorate, {variable, spv::DecorationBinding, variable == CoherentBuffers ? 1u : 0u});
+            emit(spv::OpVariable, {BufferArrayPointer, variable, spv::StorageClassStorageBuffer});
+        }
+        emit(spv::OpDecorate, {CoherentBuffers, spv::DecorationCoherent});
     }
 
     void emit(spv::Op op, std::initializer_list<std::uint32_t> operands) {
@@ -395,6 +410,37 @@ int main() {
         module.emit(spv::OpConvertUToPtr, {PhysicalPointer, First + 10u, Two});
         module.emit(spv::OpStore, {First + 10u, Three});
         module.emit(spv::OpLoad, {Uint, First + 6u, Storage});
+        module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+    }), true);
+    const auto elementRead = [](std::uint32_t written, std::uint32_t read, std::uint32_t element, std::uint32_t access) {
+        return [=](Module& module) {
+            module.emit(spv::OpAccessChain, {StoragePointer, First + 11u, written, Two});
+            module.emit(spv::OpStore, {First + 11u, Three});
+            module.emit(spv::OpAccessChain, {StoragePointer, First + 12u, read, element});
+            if (access == spv::MemoryAccessMaskNone) module.emit(spv::OpLoad, {Uint, First + 6u, First + 12u});
+            else module.emit(spv::OpLoad, {Uint, First + 6u, First + 12u, access});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        };
+    };
+    expect("a barrier under a buffer word read from an element the shader does not write", joined(elementRead(Buffers, Buffers, One, spv::MemoryAccessMaskNone)), false);
+    expect("a barrier under a buffer word read from the element the shader writes", joined(elementRead(Buffers, Buffers, Two, spv::MemoryAccessMaskNone)), true);
+    expect("a barrier under a buffer word read through another variable of the written binding", joined(elementRead(Buffers, BuffersAlias, Two, spv::MemoryAccessMaskNone)), true);
+    expect("a barrier under a buffer word read from an unwritten element of another variable of the written binding", joined(elementRead(Buffers, BuffersAlias, One, spv::MemoryAccessMaskNone)), false);
+    expect("a barrier under a volatile buffer word read from an element the shader does not write", joined(elementRead(Buffers, Buffers, One, spv::MemoryAccessVolatileMask)), true);
+    expect("a barrier under a coherent buffer word read from a binding the shader does not write", joined(elementRead(Buffers, CoherentBuffers, One, spv::MemoryAccessMaskNone)), true);
+    expect("a barrier under a buffer word read from a computed element while another element is written", joined([](Module& module) {
+        module.emit(spv::OpAccessChain, {StoragePointer, First + 11u, Buffers, Two});
+        module.emit(spv::OpStore, {First + 11u, Three});
+        module.emit(spv::OpCopyObject, {Uint, First + 13u, One});
+        module.emit(spv::OpAccessChain, {StoragePointer, First + 12u, Buffers, First + 13u});
+        module.emit(spv::OpLoad, {Uint, First + 6u, First + 12u});
+        module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+    }), true);
+    expect("a barrier under an unwritten buffer element read after a device-address store", joined([](Module& module) {
+        module.emit(spv::OpConvertUToPtr, {PhysicalPointer, First + 10u, Two});
+        module.emit(spv::OpStore, {First + 10u, Three});
+        module.emit(spv::OpAccessChain, {StoragePointer, First + 12u, Buffers, One});
+        module.emit(spv::OpLoad, {Uint, First + 6u, First + 12u});
         module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
     }), true);
     expect("a barrier under a workgroup word read at a lane index", joined([](Module& module) {

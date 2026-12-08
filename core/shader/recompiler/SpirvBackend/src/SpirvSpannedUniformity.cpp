@@ -1,8 +1,10 @@
 #include "SpirvInstructionOperands.hpp"
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -33,6 +35,9 @@ struct Module {
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_set<std::uint32_t> nonWritable;
     std::unordered_set<std::uint32_t> specConstants;
+    std::unordered_map<std::uint32_t, std::uint32_t> descriptorSets;
+    std::unordered_map<std::uint32_t, std::uint32_t> bindings;
+    std::unordered_set<std::uint32_t> coherent;
     std::vector<Function> functions;
 };
 
@@ -50,6 +55,9 @@ Module Parse(std::span<const std::uint32_t> words) {
         case spv::OpDecorate:
             if (instruction.size() >= 4u && instruction[2] == spv::DecorationBuiltIn) module.builtins[instruction[1]] = instruction[3];
             if (instruction.size() >= 3u && instruction[2] == spv::DecorationNonWritable) module.nonWritable.insert(instruction[1]);
+            if (instruction.size() >= 4u && instruction[2] == spv::DecorationDescriptorSet) module.descriptorSets[instruction[1]] = instruction[3];
+            if (instruction.size() >= 4u && instruction[2] == spv::DecorationBinding) module.bindings[instruction[1]] = instruction[3];
+            if (instruction.size() >= 3u && instruction[2] == spv::DecorationCoherent) module.coherent.insert(instruction[1]);
             break;
         case spv::OpTypePointer:
             if (instruction.size() >= 4u) module.pointerClasses[instruction[1]] = instruction[2];
@@ -190,8 +198,24 @@ public:
         for (const auto& function : module.functions) {
             for (const auto& block : function.blocks) {
                 for (const auto& instruction : block.body) {
+                    const auto op = Opcode(instruction);
+                    if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && instruction.size() > 3u) {
+                        const auto constant = instruction.size() > 4u ? module.constants.find(instruction[4]) : module.constants.end();
+                        links[instruction[2]] = {instruction[3], instruction.size() > 4u ? (constant != module.constants.end() ? constant->second : AnyElement) : WholeVariable};
+                    }
+                }
+            }
+        }
+        for (const auto& function : module.functions) {
+            for (const auto& block : function.blocks) {
+                for (const auto& instruction : block.body) {
                     const auto pointer = WrittenPointer(instruction);
-                    if (pointer != 0u) written.insert(ClassOf(pointer));
+                    if (pointer != 0u) {
+                        written.insert(ClassOf(pointer));
+                        const auto [variable, element] = ElementOf(pointer);
+                        if (module.storageClasses.contains(variable)) writtenElements.emplace(MemoryOf(variable), element);
+                        else unknownBaseWrites.insert(ClassOf(pointer));
+                    }
                     if (Opcode(instruction) == spv::OpImageWrite) written.insert(spv::StorageClassImage);
                 }
             }
@@ -267,10 +291,39 @@ private:
         return fenced && storageClass != spv::StorageClassWorkgroup && storageClass != UnknownClass;
     }
 
-    bool Racy(std::uint32_t pointer, bool fenced) const {
+    std::pair<std::uint32_t, std::uint32_t> ElementOf(std::uint32_t pointer) const {
+        std::uint32_t element = WholeVariable;
+        for (std::size_t depth = 0u; depth < 64u; ++depth) {
+            const auto found = links.find(pointer);
+            if (found == links.end()) break;
+            element = found->second.second;
+            pointer = found->second.first;
+        }
+        return {pointer, element};
+    }
+
+    std::uint64_t MemoryOf(std::uint32_t variable) const {
+        const auto set = module.descriptorSets.find(variable);
+        const auto binding = module.bindings.find(variable);
+        if (set == module.descriptorSets.end() || binding == module.bindings.end()) return variable;
+        return (1ull << 63u) | (static_cast<std::uint64_t>(set->second) << 32u) | binding->second;
+    }
+
+    bool ElementWritten(std::uint32_t pointer) const {
+        const auto [variable, element] = ElementOf(pointer);
+        if (!module.storageClasses.contains(variable) || module.coherent.contains(variable) || unknownBaseWrites.contains(ClassOf(pointer)) || unknownBaseWrites.contains(UnknownClass)) return true;
+        const auto memory = MemoryOf(variable);
+        const auto first = writtenElements.lower_bound({memory, 0u});
+        if (first == writtenElements.end() || first->first != memory) return false;
+        if (element == AnyElement || element == WholeVariable) return true;
+        return writtenElements.contains({memory, element}) || writtenElements.contains({memory, AnyElement}) || writtenElements.contains({memory, WholeVariable});
+    }
+
+    bool Racy(std::uint32_t pointer, bool fenced, bool volatileAccess = false) const {
         const auto storageClass = ClassOf(pointer);
         if (storageClass != UnknownClass && (PrivateStorage(storageClass) || storageClass == spv::StorageClassInput)) return false;
         if (!Written(storageClass)) return false;
+        if (storageClass == spv::StorageClassStorageBuffer && !volatileAccess && !ElementWritten(pointer)) return false;
         return !fenced || storageClass != spv::StorageClassWorkgroup;
     }
 
@@ -489,6 +542,8 @@ private:
             if (!split) continue;
             for (const auto node : construct) decidedBy.try_emplace(node, decider);
             if (mergeOp == spv::OpLoopMerge) decidedBy.try_emplace(header, decider);
+            for (const auto node : construct) whyDivergent.insert_or_assign(node, "inside the construct of header %" + std::to_string(header) + " (merge %" + std::to_string(merge) + ", decided at %" + std::to_string(decider.first) + (decider.second != 0u ? " on %" + std::to_string(decider.second) + ", which comes from " + RootOf(decider.second) : std::string()) + ")");
+            if (mergeOp == spv::OpLoopMerge) whyDivergent.try_emplace(header, "the loop header %" + std::to_string(header));
             divergent.insert(construct.begin(), construct.end());
             if (mergeOp == spv::OpLoopMerge) divergent.insert(header);
             divergentMerges.insert(merge);
@@ -501,9 +556,12 @@ private:
             }
             if (exits) {
                 const auto after = Reachable(flow, merge);
+                for (const auto node : after) whyDivergent.try_emplace(node, "after an exit inside the construct of header %" + std::to_string(header));
                 divergent.insert(after.begin(), after.end());
             } else if (escapes) {
                 const auto after = Construct(flow, merge, 0u);
+                whyDivergent.try_emplace(merge, "the merge of header %" + std::to_string(header) + ", which a branch escapes");
+                for (const auto node : after) whyDivergent.try_emplace(node, "after an escape from the construct of header %" + std::to_string(header));
                 divergent.insert(merge);
                 divergent.insert(after.begin(), after.end());
             }
@@ -522,7 +580,7 @@ private:
                         storedNonUniform.insert(variable);
                         if (NonUniform(instruction[2])) storedWhy.try_emplace(variable, "is stored %" + std::to_string(instruction[2]) + ", which comes from " + RootOf(instruction[2]));
                         else if (NonUniform(instruction[1])) storedWhy.try_emplace(variable, "is stored through a per-invocation pointer");
-                        else storedWhy.try_emplace(variable, "is stored in divergent flow in block %" + std::to_string(label));
+                        else storedWhy.try_emplace(variable, "is stored in divergent flow in block %" + std::to_string(label) + " (" + (whyDivergent.contains(label) ? whyDivergent.at(label) : std::string("?")) + ")");
                     }
                     continue;
                 }
@@ -556,7 +614,7 @@ private:
                         root = "a load of %" + std::to_string(variable) + ", which " + (why != storedWhy.end() ? why->second : std::string("is stored a per-invocation value or in divergent flow"));
                     }
                     else if (storage != module.storageClasses.end() && storage->second == spv::StorageClassInput && builtin == module.builtins.end()) root = "a load of the Input variable %" + std::to_string(variable);
-                    else if (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
+                    else if (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore, instruction.size() > 4u && (instruction[4] & spv::MemoryAccessVolatileMask) != 0u)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
                     varying = !root.empty();
                     break;
                 }
@@ -613,6 +671,12 @@ private:
     std::unordered_set<std::uint32_t> varyingFunctions;
     std::unordered_map<std::uint32_t, std::string> roots;
     std::unordered_map<std::uint32_t, std::string> storedWhy;
+    std::unordered_map<std::uint32_t, std::string> whyDivergent;
+    static constexpr std::uint32_t AnyElement = 0xfffffffeu;
+    static constexpr std::uint32_t WholeVariable = 0xfffffffdu;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> links;
+    std::set<std::pair<std::uint64_t, std::uint32_t>> writtenElements;
+    std::unordered_set<std::uint32_t> unknownBaseWrites;
     std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> decidedBy;
     std::optional<std::string> report;
 };

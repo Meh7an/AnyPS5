@@ -39,6 +39,15 @@ enum class RuntimeSwitch : std::size_t {
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
     WindowSelects,
+    NoParallelTableCompare,
+    NoTableCompareSkip,
+    NoReresolveCompareAhead,
+    NoPendingRangeProof,
+    VerifyWriteStamps,
+    NoTableViewProof,
+    VerifyTableViews,
+    NoDccViewProof,
+    NoPendingDemote,
     Count,
 };
 

@@ -220,6 +220,31 @@ void RunShadowedUnitUnderWriter(AgcDriver::VulkanDevice& device, const GuestBloc
     Require(flushedWords[FarDword] == Stored, what + "the flushed image's texel was not stored");
 }
 
+void RequireRangedMarks(std::uint64_t since, std::span<const AgcDriver::Graphics::ShadowedRange> ranges, const std::string& what) {
+    using AgcDriver::Graphics::StorageTexture;
+    const auto covered = [&](std::uint64_t address) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= address && address < range.end; });
+    };
+    std::uint64_t outerBegin = ranges.front().begin;
+    std::uint64_t outerEnd = ranges.front().end;
+    for (const auto& range : ranges) {
+        outerBegin = std::min(outerBegin, range.begin);
+        outerEnd = std::max(outerEnd, range.end);
+        Require(!StorageTexture::PendingUnchangedOver(since, range.begin, 1), what + "the retile did not record the first byte of a retiled span");
+        Require(!StorageTexture::PendingUnchangedOver(since, range.end - 1u, 1), what + "the retile did not record the last byte of a retiled span");
+    }
+    Require(StorageTexture::PendingUnchangedOver(since, outerBegin - 1u, 1), what + "the retile recorded the byte before every span");
+    Require(StorageTexture::PendingUnchangedOver(since, outerEnd, 1), what + "the retile recorded the byte after every span");
+    for (const auto& range : ranges) {
+        for (const auto probe : {range.begin - 1u, range.end}) {
+            if (covered(probe) || probe < outerBegin || probe >= outerEnd) continue;
+            const bool unchanged = StorageTexture::PendingUnchangedOver(since, probe, 1);
+            if (ranges.size() <= 32) Require(unchanged, what + "the retile recorded a gap byte between its spans although it records each span");
+            else Require(!unchanged, what + "the retile of more than 32 spans did not record the span that covers them all");
+        }
+    }
+}
+
 void ShadowSpansAndPublish(const AgcDriver::Graphics::Context& context, std::uint64_t unit, std::span<const std::pair<std::size_t, std::size_t>> spans, std::uint32_t word, const std::string& what) {
     using namespace AgcDriver::Graphics;
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -239,7 +264,9 @@ void ShadowSpansAndPublish(const AgcDriver::Graphics::Context& context, std::uin
     recorder->MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     std::vector<ShadowedRange> ranges;
     for (const auto& [from, to] : spans) ranges.push_back({unit + from, unit + to, destination->slab});
+    const auto since = StorageTexture::PendingSerial();
     MarkShadowed(*import, ranges, AgcDriver::GuestMemory::TrackerGeneration());
+    RequireRangedMarks(since, ranges, what);
     Require(PublishShadow(unit, ShadowUnitBytes, PublishScope::Whole, PublishReason::Address) == 1, what + "the publish selected no unit");
     recorder->Sync();
 }
@@ -287,6 +314,11 @@ void RunPartlyShadowedUnitPublish(AgcDriver::VulkanDevice& device, const GuestBl
     ShadowSpansAndPublish(context, apart, againSpan, Overwritten, again);
     device.WaitIdle();
     RequireQuarters(apart, {SlabWord, Overwritten, Initial, SlabWord}, again);
+    const std::string many = "storage flush ordering, publish of a unit retiled in 33 spans: ";
+    std::array<std::pair<std::size_t, std::size_t>, 33> manySpans;
+    for (std::size_t index = 0; index < manySpans.size(); ++index) manySpans[index] = {index * 256u, index * 256u + 128u};
+    ShadowSpansAndPublish(context, half, manySpans, SlabWord, many);
+    device.WaitIdle();
 }
 
 void RunImportEdgeUnitPublish(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::size_t trim) {

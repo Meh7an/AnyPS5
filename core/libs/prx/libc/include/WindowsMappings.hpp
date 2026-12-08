@@ -105,6 +105,7 @@ public:
                     invalidate(mapped->first, mapped->second);
                 }
                 updateResidentNoAccess(cursor & ~(pageBytes - 1), stop, protection);
+                forgetMappedZero(cursor & ~(pageBytes - 1), stop);
                 DWORD previous;
                 if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous)) fail("protect guest memory");
                 cursor = stop;
@@ -126,7 +127,9 @@ public:
         for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
             split(cursor, pageBytes);
             if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
+            mappedZeros[cursor] = MappedZero{cursor + pageBytes, allSubpages};
         }
+        collectableRanges.clear();
     }
 
     void Map(void* address, std::size_t bytes, HANDLE section, std::uint64_t offset, DWORD protection, bool watched = false, bool resident = false, DWORD viewProtection = PAGE_EXECUTE_READWRITE, std::size_t sectionBytes = SIZE_MAX, std::vector<std::pair<std::uintptr_t, std::size_t>>* createdPrivate = nullptr) {
@@ -250,6 +253,7 @@ public:
         std::lock_guard lock(mutex);
         disown(address, address + bytes);
         collectableRanges.clear();
+        forgetMappedZero(address, address + bytes);
         for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
             it->second.protection = protection;
             it->second.armed = 0;
@@ -653,6 +657,12 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
+    std::size_t CollectableWhy(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return 6;
+        std::lock_guard lock(mutex);
+        return uncollectable(address, address + bytes);
+    }
+
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
         std::lock_guard lock(mutex);
         const auto capacity = *count;
@@ -837,6 +847,23 @@ private:
                 if (collection == Collection::Fresh) {
                     const auto next = views.lower_bound(cursor);
                     cursor = next == views.end() ? end : std::min(end, next->first);
+                    continue;
+                }
+                if (const auto zero = mappedZeroAt(cursor); zero != mappedZeros.end()) {
+                    const auto base = zero->first;
+                    const auto stop = std::min(end, zero->second.end);
+                    if (collection == Collection::All) {
+                        for (std::size_t sub = 0; sub < subpages; ++sub) {
+                            const auto bit = static_cast<std::uint8_t>(1u << sub);
+                            const auto from = std::max(cursor, base + sub * subpageBytes);
+                            const auto to = std::min(stop, base + (sub + 1) * subpageBytes);
+                            if (from >= to || (zero->second.unreported & bit) == 0) continue;
+                            if (*count == capacity) return true;
+                            pages[(*count)++] = reinterpret_cast<void*>(from);
+                            if (clear) zero->second.unreported &= static_cast<std::uint8_t>(~bit);
+                        }
+                    }
+                    cursor = stop;
                     continue;
                 }
                 const auto allocationEnd = privateAllocationEnd(cursor);
@@ -1128,9 +1155,7 @@ private:
         }
     }
 
-    bool collectable(std::uintptr_t address, std::uintptr_t end) {
-        const auto proven = collectableRanges.upper_bound(address);
-        if (proven != collectableRanges.begin() && std::prev(proven)->second >= end) return true;
+    std::size_t uncollectable(std::uintptr_t address, std::uintptr_t end) {
         auto resIt = residentRuns.upper_bound(address);
         if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
         bool viewsReady = false;
@@ -1138,7 +1163,7 @@ private:
         for (auto cursor = address; cursor < end;) {
             while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
             if (resIt != residentRuns.end() && resIt->first <= cursor && !resIt->second.hasNoAccess) {
-                if (!watchResident) return false;
+                if (!watchResident) return 1;
                 cursor = std::min(end, resIt->second.end);
                 continue;
             }
@@ -1148,14 +1173,26 @@ private:
                 viewsReady = true;
             }
             if (const auto found = viewAt(base, position); found != views.end()) {
-                if (found->second.protection == PAGE_NOACCESS || (found->second.resident ? !watchResident : found->second.page->comparedWhenShared)) return false;
+                if (found->second.protection == PAGE_NOACCESS) return 2;
+                if (found->second.resident ? !watchResident : found->second.page->comparedWhenShared) return found->second.resident ? 3 : 4;
                 cursor = std::min(end, base + pageBytes);
                 continue;
             }
+            if (const auto zero = mappedZeroAt(cursor); zero != mappedZeros.end()) {
+                cursor = std::min(end, zero->second.end);
+                continue;
+            }
             const auto allocationEnd = privateAllocationEnd(cursor);
-            if (allocationEnd == 0) return false;
+            if (allocationEnd == 0) return 5;
             cursor = std::min(end, allocationEnd);
         }
+        return 0;
+    }
+
+    bool collectable(std::uintptr_t address, std::uintptr_t end) {
+        const auto proven = collectableRanges.upper_bound(address);
+        if (proven != collectableRanges.begin() && std::prev(proven)->second >= end) return true;
+        if (uncollectable(address, end) != 0) return false;
         remember(collectableRanges, address, end);
         return true;
     }
@@ -1716,6 +1753,7 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        forgetMappedZero(address, end);
         forgetClean(address, end);
         breakRun(address);
         breakRun(end);
@@ -1818,6 +1856,27 @@ private:
     Ranges cleanRanges;
     Ranges collectableRanges;
     Ranges privateAllocations;
+    struct MappedZero {
+        std::uintptr_t end;
+        std::uint8_t unreported;
+    };
+    using MappedZeros = std::map<std::uintptr_t, MappedZero>;
+    MappedZeros mappedZeros;
+
+    MappedZeros::iterator mappedZeroAt(std::uintptr_t address) {
+        static const bool enabled = std::getenv("APS5_NO_ZERO_PAGE_COLLECT") == nullptr;
+        if (!enabled) return mappedZeros.end();
+        const auto next = mappedZeros.upper_bound(address);
+        if (next == mappedZeros.begin()) return mappedZeros.end();
+        const auto found = std::prev(next);
+        return address < found->second.end ? found : mappedZeros.end();
+    }
+
+    void forgetMappedZero(std::uintptr_t address, std::uintptr_t end) {
+        auto it = mappedZeros.upper_bound(address);
+        if (it != mappedZeros.begin() && std::prev(it)->second.end > address) --it;
+        while (it != mappedZeros.end() && it->first < end) it = mappedZeros.erase(it);
+    }
 #ifdef APS5_COUNT_MAPPING_QUERIES
     std::uint64_t collectSystemCalls = 0;
     std::uint64_t collectPieces = 0;

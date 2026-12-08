@@ -11,6 +11,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/GraphicsRecording.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/InventoryRecording.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "CompiledVariant.hpp"
@@ -2094,9 +2096,23 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& pla
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
     }
+    const auto prebuildCompute = [&](const PreparedShaders::Entry& entry) {
+        if (plan.prebuildDevice == nullptr || !request.target.registrationModules || request.shader.stage != ShaderRecompiler::ShaderStage::Compute || !LibraryPrebuildEnabled() || entry.handle == nullptr) return;
+        try {
+            auto result = ShaderRecompiler::RegistrationResult(request, *entry.handle);
+            if (result == nullptr) return;
+            SubmitComputePrebuild([device = plan.prebuildDevice, result = std::move(result), program = plan.program] {
+                try { device->PrebuildComputePipeline(*result, program); } catch (const std::exception&) {}
+            });
+        } catch (const std::exception& error) {
+            APS5_LOG_OUT("compute pipeline prebuild skipped: %s", error.what());
+        }
+    };
     if (request.context.compute) {
+        prebuildCompute(entries.front());
         request.context.compute->partialThreads = {1, 1, 1};
         append();
+        prebuildCompute(entries.back());
     } else if (request.context.pixel) {
         request.layout.pushConstantSizeBytes = 0;
         append();
@@ -2326,12 +2342,13 @@ private:
 
 public:
 
-    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0) {
+    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0, bool urgent = false) {
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
                 const auto sequence = ++submitted;
-                if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                if (urgent) tasks.insert(std::ranges::find_if(tasks, [](const Task& queued) { return !queued.urgent; }), {std::move(task), prepared, sequence, budgeted, program, true});
+                else if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
                 else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
                 if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
                 unfinished.insert(sequence);
@@ -2543,6 +2560,7 @@ private:
         std::uint64_t sequence = 0;
         bool budgeted = false;
         std::uint64_t program = 0;
+        bool urgent = false;
     };
 
     std::mutex mutex;
@@ -2657,6 +2675,10 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
 
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
+}
+
+void SubmitUrgentLibraryPrebuild(std::function<void()> task) {
+    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, 0, true);
 }
 
 bool LibraryPrebuildsWaiting() {
@@ -2826,6 +2848,7 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     }
     for (const auto reg : context) state.context.insert_or_assign(reg.offset, reg.value);
     for (const auto reg : primitive) state.userConfig.insert_or_assign(reg.offset, reg.value);
+    Precompile::RecordPrimitiveState(selectedStages, context, primitive);
     const auto localDevice = device.Load();
     require(localDevice != nullptr, "graphics ABI device is missing");
     for (const auto& selected : selectedStages) {
@@ -2975,6 +2998,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     const auto snapshot = RegisteredHeader(*registry, shader);
     require(snapshot != nullptr, "static ABI refers to a replaced shader header");
     require(snapshot->registeredState != nullptr, "registered shader state is missing");
+    if (fields.type == 1) Precompile::RecordInterpolantInputs(*snapshot, context);
     QueueState state{};
     state.shader = snapshot->registeredState->shader.Expand();
     state.context = snapshot->registeredState->context.Expand();
@@ -3134,6 +3158,18 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.ResolveGraphicsAbi");
     CheckFailure();
+    if (vertex != nullptr && pixel != nullptr && Precompile::GraphicsRecordingEnabled()) {
+        std::shared_ptr<const ShaderRegistry> recording;
+        {
+            std::lock_guard lock(mutex);
+            recording = shaders;
+        }
+        if (recording != nullptr) {
+            const auto front = RegisteredHeader(*recording, vertex);
+            const auto fragment = RegisteredHeader(*recording, pixel);
+            if (front != nullptr && fragment != nullptr) Precompile::RecordInterpolantPair(*front, *fragment);
+        }
+    }
     if ((primitiveType != 0 && primitiveType != 7 && primitiveType != 17) || pixel == nullptr) return;
     ShaderPreparationTransaction transaction;
     require(vertex != nullptr && pixel != nullptr, "rectangle ABI requires vertex and fragment shaders");
@@ -3307,6 +3343,24 @@ ShaderSnapshot PrepareStencilCopyPixelProgram(bool multisampled) {
     return copy;
 }
 
+std::shared_ptr<ShaderRecompiler::RecompileRequest> PlanRegisteredCompute(std::shared_ptr<ShaderSnapshot> snapshot, const VulkanDevice& device) {
+    require(snapshot->type == 0, "only a compute program has a registration request to plan ahead");
+    snapshot->registeredState = std::make_shared<const RegisteredShaderState>(DecodeRegisteredState(*snapshot));
+    QueueState registered{};
+    registered.shader = snapshot->registeredState->shader.Expand();
+    registered.context = snapshot->registeredState->context.Expand();
+    registered.userConfig = snapshot->registeredState->userConfig.Expand();
+    bool refused = false;
+    auto preparation = PlanRegistered(*snapshot, device, registered, false, &refused);
+    if (preparation == nullptr) return nullptr;
+    struct Planned {
+        std::shared_ptr<ShaderSnapshot> snapshot;
+        std::unique_ptr<RegisteredPreparation> preparation;
+    };
+    const auto planned = std::make_shared<Planned>(std::move(snapshot), std::move(preparation));
+    return {planned, &*planned->preparation->request};
+}
+
 std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
     std::lock_guard lock(mutex);
     return shaders;
@@ -3411,6 +3465,7 @@ void Driver::RegisterShader(const Shader* shader) {
         std::fprintf(stderr, "\n");
     }
     const auto published = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
+    Precompile::RecordShaderRegistration(*published);
     std::lock_guard lock(mutex);
     rethrowFailure();
     PublishRegisteredShader(shaders, published);

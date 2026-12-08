@@ -150,6 +150,19 @@ MemoryAccounting::Snapshot MemoryAccounting::Read(VkDevice device) {
     return result;
 }
 
+VkDeviceSize MemoryAccounting::Tracked(VkDevice device, std::uint32_t heap) {
+    if (!Enabled()) return 0;
+    auto& state = accounting();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.devices.find(device);
+    if (found == state.devices.end()) return 0;
+    VkDeviceSize bytes = 0;
+    for (const auto& [memory, allocation] : found->second.allocations) {
+        if (allocation.heap == heap) bytes += allocation.bytes;
+    }
+    return bytes;
+}
+
 void MemoryAccounting::Report(const Context& context, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, const StorageTextureBudgetSnapshot& storage) noexcept {
     if (!Enabled()) return;
     try {
@@ -162,27 +175,35 @@ void MemoryAccounting::Report(const Context& context, const VkPhysicalDeviceMemo
             last = now;
         }
         const auto snapshot = Read(context.device);
-        std::map<std::pair<std::uint32_t, std::string>, std::array<VkDeviceSize, 2>> categories;
-        std::array<std::array<VkDeviceSize, 2>, VK_MAX_MEMORY_HEAPS> totals{};
+        constexpr VkDeviceSize allocationGranule = 65536;
+        std::map<std::pair<std::uint32_t, std::string>, std::array<VkDeviceSize, 4>> categories;
+        std::array<std::array<VkDeviceSize, 4>, VK_MAX_MEMORY_HEAPS> totals{};
         for (const auto& allocation : snapshot.allocations) {
+            const auto rounded = (allocation.bytes + allocationGranule - 1) / allocationGranule * allocationGranule;
             auto& category = categories[{allocation.heap, allocation.category}];
             category[0] += allocation.bytes - allocation.retained;
             category[1] += allocation.retained;
+            category[2] += 1;
+            category[3] += rounded;
             if (allocation.heap >= VK_MAX_MEMORY_HEAPS) continue;
             totals[allocation.heap][0] += allocation.bytes;
             totals[allocation.heap][1] += allocation.retained;
+            totals[allocation.heap][2] += 1;
+            totals[allocation.heap][3] += rounded;
         }
         for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS; ++heap) {
             const auto allocated = totals[heap][0];
             const auto retained = totals[heap][1];
             const auto usage = reported.heapUsage[heap];
-            std::fprintf(stderr, "[gpu-memory] heap=%u budget=%llu usage=%llu allocated=%llu active=%llu retained=%llu unattributed_usage=%llu tracked_above_usage=%llu complete=%u\n", heap,
+            std::fprintf(stderr, "[gpu-memory] heap=%u budget=%llu usage=%llu allocated=%llu active=%llu retained=%llu unattributed_usage=%llu tracked_above_usage=%llu complete=%u allocations=%llu rounded=%llu\n", heap,
                 static_cast<unsigned long long>(reported.heapBudget[heap]), static_cast<unsigned long long>(usage), static_cast<unsigned long long>(allocated),
                 static_cast<unsigned long long>(allocated - retained), static_cast<unsigned long long>(retained), static_cast<unsigned long long>(usage - std::min(usage, allocated)),
-                static_cast<unsigned long long>(allocated - std::min(usage, allocated)), snapshot.complete ? 1u : 0u);
+                static_cast<unsigned long long>(allocated - std::min(usage, allocated)), snapshot.complete ? 1u : 0u,
+                static_cast<unsigned long long>(totals[heap][2]), static_cast<unsigned long long>(totals[heap][3]));
         }
         for (const auto& [key, bytes] : categories) {
-            std::fprintf(stderr, "[gpu-memory] heap=%u category=\"%s\" active=%llu retained=%llu\n", key.first, key.second.c_str(), static_cast<unsigned long long>(bytes[0]), static_cast<unsigned long long>(bytes[1]));
+            std::fprintf(stderr, "[gpu-memory] heap=%u category=\"%s\" active=%llu retained=%llu allocations=%llu rounded=%llu\n", key.first, key.second.c_str(), static_cast<unsigned long long>(bytes[0]), static_cast<unsigned long long>(bytes[1]),
+                static_cast<unsigned long long>(bytes[2]), static_cast<unsigned long long>(bytes[3]));
         }
         if (storage.heap) {
             std::fprintf(stderr, "[gpu-memory] storage heap=%u sampled_live=%llu storage_cached=%llu reserved=%llu available=%llu cap=%llu selected=%llu\n", *storage.heap,

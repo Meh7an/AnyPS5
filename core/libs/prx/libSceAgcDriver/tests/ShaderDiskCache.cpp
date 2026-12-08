@@ -1318,15 +1318,13 @@ void verifyPersist() {
     require(persisted != nullptr, "a persisted entry was not read back");
     const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
 #ifdef _WIN32
-    MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "persisted SPIR-V is not a mapped cache entry");
+    require(persisted->artifact.spirv.Deferred() && !persisted->artifact.spirv.Mapped(), "persisted SPIR-V is not read on demand from its cache entry");
     const auto close = [](void* handle) { CloseHandle(handle); };
     std::unique_ptr<void, decltype(close)> writer(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr), close);
     require(writer.get() != INVALID_HANDLE_VALUE, "cannot retain the published cache writer");
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "cannot load a cache entry while its writer retains rename access");
-    const auto& loadedWords = loaded.artifact.spirv;
-    require(VirtualQuery(loadedWords.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "cache loading with a retained writer did not map the entry");
+    require(loaded.artifact.spirv.Deferred(), "cache loading with a retained writer did not map the entry");
     writer.reset();
 #endif
     requireSameVariant(variant, *persisted, "persist round trip");
@@ -1346,6 +1344,38 @@ void verifyPersist() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a persisted entry whose file was replaced and removed");
 }
 
+void verifyDeferredSpirv() {
+    SampleRequest sample;
+    auto key = sample.Key();
+    key.push_back(std::byte{0x44});
+    auto variant = sampleVariant();
+    std::vector<std::uint32_t> words{0x07230203u, 0x00010600u, 7u, 4096u, 0u};
+    for (std::uint32_t index = 0; index < 60000u; ++index) words.push_back((3u << 16u) | (index % 97u));
+    variant.artifact.spirv = words;
+    const auto persisted = ShaderDiskCache::Persist(key, variant);
+    require(persisted != nullptr && persisted->artifact.spirv.Deferred(), "a persisted module is not read on demand");
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    require(std::filesystem::file_size(path) < words.size() * sizeof(std::uint32_t) / 2u, "a stored entry is not packed");
+    const auto& spirv = persisted->artifact.spirv;
+    require(spirv.size() == words.size() && !spirv.empty(), "a deferred module reports another size");
+    for (std::size_t index = 0; index < SharedSpirv::HeaderWords; ++index) require(spirv[index] == words[index], "a deferred module reports another header word");
+    require(spirv.ContentHash() == SharedSpirv(words).ContentHash(), "a deferred module reports another content hash");
+    {
+        const auto reading = spirv.Read();
+        require(std::ranges::equal(reading.words, words), "a deferred module unpacks to other words");
+        const auto again = spirv.Read();
+        require(again.words.data() == reading.words.data(), "a second reader of a deferred module unpacked it again");
+        const SharedSpirv copy = spirv;
+        require(copy.Words().data() == reading.words.data() && copy == spirv, "a copy of a deferred module does not share its words");
+    }
+    require(spirv[words.size() - 1u] == words.back() && std::ranges::equal(spirv.Copy(), words), "a deferred module differs after its readers left");
+    auto changed = spirv;
+    changed[5] ^= 1u;
+    require(!changed.Deferred() && changed[5] != spirv[5] && spirv[5] == words[5], "writing to a copy of a deferred module changed its source");
+    CompiledVariant loaded;
+    require(ShaderDiskCache::Load(key, loaded) && loaded.artifact.spirv.Deferred() && loaded.artifact.spirv == spirv, "a loaded entry does not yield the stored module");
+}
+
 void verifyReleaseMapped() {
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010000u, 1u, 2u, 3u};
     const SharedSpirv owned(words);
@@ -1357,7 +1387,7 @@ void verifyReleaseMapped() {
     const auto persisted = ShaderDiskCache::Persist(key, variant);
     require(persisted != nullptr, "a persisted entry was not read back");
 #ifdef _WIN32
-    require(persisted->artifact.spirv.Mapped(), "persisted SPIR-V is not a mapped cache entry");
+    require(persisted->artifact.spirv.Deferred(), "persisted SPIR-V is not read on demand from its cache entry");
 #endif
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
@@ -1400,9 +1430,7 @@ void verifyLongHostPaths() {
     require(ReadWholeFile(files.front(), published) && published == EncodeEntry(key, variant),
             "the long-path cache entry was not correctly published before mapping");
     require(persisted != nullptr, "a long-path cache entry was not persisted and mapped");
-    MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED,
-            "long-path persisted SPIR-V is not mapped");
+    require(persisted->artifact.spirv.Deferred(), "long-path persisted SPIR-V is not read on demand from its cache entry");
     requireSameVariant(variant, *persisted, "long-path persist round trip");
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "a long-path persisted cache entry did not load");
@@ -3195,6 +3223,7 @@ int main(int argc, char** argv) {
         verifySpecializedStore();
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
+        verifyDeferredSpirv();
         verifyReleaseMapped();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));

@@ -65,6 +65,7 @@ std::uint64_t SampledTextureBudget(const VkPhysicalDeviceMemoryProperties& memor
 bool SampledBudgetReportDue(std::uint64_t reported, std::uint64_t budget, std::chrono::steady_clock::duration sinceReport);
 std::optional<std::uint32_t> LargestDeviceLocalHeap(const VkPhysicalDeviceMemoryProperties& memory);
 std::uint64_t StorageTextureCacheBudget(const Context& context);
+void ReportStorageChurn();
 inline constexpr std::uint64_t SpareSnapshotPresents = 16;
 struct TextureCacheUse {
     std::size_t sampledEntries = 0;
@@ -203,6 +204,19 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t precompared = 0;
+    std::uint64_t precompareUsed = 0;
+    std::uint64_t lookupsSkipped = 0;
+    std::uint64_t stampsChecked = 0;
+    std::uint64_t stampsStale = 0;
+    std::uint64_t stampsRaced = 0;
+    std::uint64_t stampsSkipped = 0;
+    std::uint64_t viewsProved = 0;
+    std::uint64_t viewsVerified = 0;
+    std::uint64_t viewsMismatched = 0;
+    std::uint64_t viewsProvedDcc = 0;
+    std::uint64_t viewsOverlapping = 0;
+    std::uint64_t viewsNested = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
@@ -253,6 +267,15 @@ struct TableVramSummary {
 };
 TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images);
 std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint64_t bound, const TableVramSummary& summary);
+void SetPrecompareHookForTest(void (*hook)());
+void SetStampVerifyHookForTest(void (*hook)(std::uint64_t address));
+void SetViewProofMinimumEntriesForTest(std::size_t entries);
+struct ViewSpanForTest {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool view = false;
+};
+std::size_t DropSameBaseViewsForTest(std::vector<ViewSpanForTest>& spans, std::size_t& nested);
 std::uint64_t SampledTexturesCleared();
 std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();

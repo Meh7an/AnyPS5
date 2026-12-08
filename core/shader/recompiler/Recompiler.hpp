@@ -376,6 +376,8 @@ struct SpirvTarget {
     bool float64DenormPreserve = false;
     bool registrationModules = false;
     std::uint32_t registrationWordLimit = 200000u;
+    bool runtimeBufferFormats = false;
+    bool runtimeImageState = false;
     bool vertexSubgroups = true;
     bool tessellationEvaluationSubgroups = true;
     bool pixelWave32Subgroups = false;
@@ -816,6 +818,18 @@ inline std::uint64_t HashSpirvWords(std::span<const std::uint32_t> words, std::u
     return hash;
 }
 
+class SpirvSource {
+public:
+    virtual ~SpirvSource() = default;
+    [[nodiscard]] virtual std::shared_ptr<const std::vector<std::uint32_t>> Load() const = 0;
+};
+
+void RetainLoadedSpirv(std::shared_ptr<const std::vector<std::uint32_t>> words);
+
+[[nodiscard]] inline SpirvContentHash HashSpirvContent(std::span<const std::uint32_t> words) {
+    return {HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+}
+
 // Compiled SPIR-V shared between a cached variant and every result materialized from it: results
 // are copied per dispatch and draw, so the words are reference counted and only duplicated when a
 // holder writes to them (tests and tools patch modules in place). Reads look like a vector.
@@ -827,33 +841,82 @@ class SharedSpirv {
     struct Holder;
 
 public:
+    static constexpr std::size_t HeaderWords = 5;
+    using Loaded = std::shared_ptr<const std::vector<std::uint32_t>>;
+
+    struct Reading {
+        Loaded keep;
+        std::span<const std::uint32_t> words;
+    };
+
     SharedSpirv() = default;
     SharedSpirv(std::vector<std::uint32_t> words) : holder(std::make_shared<Holder>(std::move(words), nullptr, std::span<const std::uint32_t>{})) {}
     SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : holder(std::make_shared<Holder>(std::vector<std::uint32_t>{}, std::move(owner), view)) {}
+    SharedSpirv(std::shared_ptr<const SpirvSource> source, std::size_t count, const std::array<std::uint32_t, HeaderWords>& header, SpirvContentHash hash) : holder(std::make_shared<Holder>(std::move(source), count, header, hash)) {}
+    SharedSpirv(const SharedSpirv& other) : holder(other.holder) {}
+    SharedSpirv(SharedSpirv&& other) noexcept : holder(std::move(other.holder)), pinned(other.pinned.exchange(nullptr, std::memory_order_acq_rel)) {}
+    SharedSpirv& operator=(const SharedSpirv& other) {
+        if (this == &other) return *this;
+        holder = other.holder;
+        pinned.store(nullptr, std::memory_order_release);
+        return *this;
+    }
+    SharedSpirv& operator=(SharedSpirv&& other) noexcept {
+        if (this == &other) return *this;
+        holder = std::move(other.holder);
+        pinned.store(other.pinned.exchange(nullptr, std::memory_order_acq_rel), std::memory_order_release);
+        return *this;
+    }
     SharedSpirv& operator=(std::vector<std::uint32_t> other) {
         holder = std::make_shared<Holder>(std::move(other), nullptr, std::span<const std::uint32_t>{});
+        pinned.store(nullptr, std::memory_order_release);
         return *this;
     }
 
-    [[nodiscard]] std::span<const std::uint32_t> Words() const { return holder ? holder->Words() : std::span<const std::uint32_t>{}; }
+    [[nodiscard]] std::span<const std::uint32_t> Words() const {
+        if (holder == nullptr) return {};
+        if (holder->source == nullptr) return holder->Words();
+        auto words = pinned.load(std::memory_order_acquire);
+        if (words == nullptr) {
+            words = holder->Load();
+            Loaded expected;
+            if (!pinned.compare_exchange_strong(expected, words, std::memory_order_acq_rel)) words = std::move(expected);
+        }
+        return *words;
+    }
+    [[nodiscard]] Reading Read() const {
+        if (holder == nullptr) return {};
+        if (holder->source == nullptr) return {nullptr, holder->Words()};
+        auto words = pinned.load(std::memory_order_acquire);
+        if (words == nullptr) words = holder->Load();
+        const std::span<const std::uint32_t> view(*words);
+        return {std::move(words), view};
+    }
     [[nodiscard]] bool Mapped() const { return holder != nullptr && holder->owner != nullptr; }
+    [[nodiscard]] bool Deferred() const { return holder != nullptr && holder->source != nullptr; }
     [[nodiscard]] SpirvContentHash ContentHash() const {
         if (holder == nullptr) return {};
         if (holder->hashed.load(std::memory_order_acquire)) return {holder->hashLow.load(std::memory_order_relaxed), holder->hashHigh.load(std::memory_order_relaxed)};
         const auto words = holder->Words();
         if (words.empty()) return {};
-        const SpirvContentHash hash{HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+        const auto hash = HashSpirvContent(words);
         holder->hashLow.store(hash.low, std::memory_order_relaxed);
         holder->hashHigh.store(hash.high, std::memory_order_relaxed);
         holder->hashed.store(true, std::memory_order_release);
         return hash;
     }
-    [[nodiscard]] std::vector<std::uint32_t> Copy() const { return {Words().begin(), Words().end()}; }
-    [[nodiscard]] std::size_t size() const { return Words().size(); }
-    [[nodiscard]] bool empty() const { return Words().empty(); }
+    [[nodiscard]] std::vector<std::uint32_t> Copy() const {
+        const auto reading = Read();
+        return {reading.words.begin(), reading.words.end()};
+    }
+    [[nodiscard]] std::size_t size() const { return holder == nullptr ? 0 : holder->source != nullptr ? holder->count : holder->Words().size(); }
+    [[nodiscard]] bool empty() const { return size() == 0; }
     [[nodiscard]] const std::uint32_t* data() const { return Words().data(); }
     [[nodiscard]] std::uint32_t* data() { return Mutable().data(); }
-    [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const { return Words()[index]; }
+    [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const {
+        if (holder != nullptr && holder->source != nullptr && index < HeaderWords && index < holder->count) return holder->header[index];
+        return Words()[index];
+    }
     [[nodiscard]] std::uint32_t& operator[](std::size_t index) { return Mutable()[index]; }
     [[nodiscard]] std::span<const std::uint32_t>::iterator begin() const { return Words().begin(); }
     [[nodiscard]] std::span<const std::uint32_t>::iterator end() const { return Words().end(); }
@@ -861,7 +924,13 @@ public:
     [[nodiscard]] std::vector<std::uint32_t>::iterator end() { return Mutable().end(); }
     void resize(std::size_t count) { Mutable().resize(count); }
     std::vector<std::uint32_t>::iterator insert(std::vector<std::uint32_t>::const_iterator where, std::initializer_list<std::uint32_t> values) { return Mutable().insert(where, values); }
-    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) { return std::ranges::equal(left.Words(), right.Words()); }
+    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) {
+        if (left.holder == right.holder) return true;
+        if (left.size() != right.size()) return false;
+        const auto first = left.Read();
+        const auto second = right.Read();
+        return std::ranges::equal(first.words, second.words);
+    }
 
     class Weak {
     public:
@@ -885,18 +954,33 @@ public:
 private:
     struct Holder {
         Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view) {}
+        Holder(std::shared_ptr<const SpirvSource> source, std::size_t count, const std::array<std::uint32_t, HeaderWords>& header, SpirvContentHash hash) : source(std::move(source)), count(count), header(header), hashLow(hash.low), hashHigh(hash.high), hashed(true) {}
         [[nodiscard]] std::span<const std::uint32_t> Words() const { return owner ? view : std::span<const std::uint32_t>(words); }
+        [[nodiscard]] Loaded Load() const {
+            auto live = loaded.load(std::memory_order_acquire).lock();
+            if (live != nullptr) return live;
+            live = source->Load();
+            if (live == nullptr || live->size() != count || HashSpirvContent(*live) != SpirvContentHash{hashLow.load(std::memory_order_relaxed), hashHigh.load(std::memory_order_relaxed)}) throw std::runtime_error("ShaderRecompiler: a shader cache entry no longer yields the SPIR-V it was loaded with");
+            loaded.store(live, std::memory_order_release);
+            RetainLoadedSpirv(live);
+            return live;
+        }
         std::vector<std::uint32_t> words;
         std::shared_ptr<const void> owner;
         std::span<const std::uint32_t> view;
+        std::shared_ptr<const SpirvSource> source;
+        std::size_t count = 0;
+        std::array<std::uint32_t, HeaderWords> header{};
+        mutable std::atomic<std::weak_ptr<const std::vector<std::uint32_t>>> loaded;
         mutable std::atomic<std::uint64_t> hashLow{0};
         mutable std::atomic<std::uint64_t> hashHigh{0};
         mutable std::atomic<bool> hashed{false};
     };
 
     std::vector<std::uint32_t>& Mutable() {
-        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr) {
+        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr || holder->source != nullptr) {
             holder = std::make_shared<Holder>(Copy(), nullptr, std::span<const std::uint32_t>{});
+            pinned.store(nullptr, std::memory_order_release);
         } else {
             holder->hashed.store(false, std::memory_order_relaxed);
         }
@@ -904,6 +988,7 @@ private:
     }
 
     std::shared_ptr<Holder> holder;
+    mutable AtomicSharedPtr<const std::vector<std::uint32_t>> pinned;
 };
 
 [[nodiscard]] SharedSpirv InternSpirv(std::vector<std::uint32_t> words);
@@ -934,6 +1019,8 @@ struct CompiledShaderArtifact {
     std::uint32_t runtimeImageCount = 0;
     std::vector<std::uint32_t> runtimeImageResources;
     bool registrationModule = false;
+    bool runtimeBufferFormats = false;
+    bool runtimeImageState = false;
     std::uint32_t bdaAbiVersion = 0;
     std::uint32_t windowLaneGuards = 0;
     std::uint32_t descriptorFaults = 0;

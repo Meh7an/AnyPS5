@@ -599,6 +599,15 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
         *top = 0;
     }
     drainOpcodes = {};
+    std::sort(drainSites.begin(), drainSites.end(), [](const DrainSiteStat& left, const DrainSiteStat& right) { return left.ns > right.ns; });
+    std::string siteText;
+    for (std::size_t i = 0; i < drainSites.size() && i < 10; ++i) {
+        char item[96];
+        std::snprintf(item, sizeof(item), " %s %llu (%.1f ms)", drainSites[i].site, static_cast<unsigned long long>(drainSites[i].count), static_cast<double>(drainSites[i].ns) / 1e6);
+        siteText += item;
+    }
+    drainSites.clear();
+    if (!siteText.empty()) AgcDriver::ProfilePrint_nid_no_patch("[draw] drain waits by site (10 s):%s\n", siteText.c_str());
     const auto perCommit = commits == 0 ? 0.0 : static_cast<double>(commitNs) / 1e3 / static_cast<double>(commits);
     const auto perDraw = enqueued == 0 ? 0.0 : static_cast<double>(fullWaitNs) / 1e3 / static_cast<double>(enqueued);
     const auto queued = enqueued == 0 ? 0.0 : static_cast<double>(depthSum) / static_cast<double>(enqueued);
@@ -737,7 +746,15 @@ void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* s
     const auto index = static_cast<std::size_t>(reason);
     ++drains[index];
     ++drainOpcodes[std::min<std::uint32_t>(opcode, 0x100)];
-    drainWaitNs[index] += elapsedNs(start);
+    const auto waited = elapsedNs(start);
+    drainWaitNs[index] += waited;
+    {
+        const char* name = site != nullptr ? site : "(unnamed)";
+        auto at = std::find_if(drainSites.begin(), drainSites.end(), [&](const DrainSiteStat& entry) { return entry.site == name || std::strcmp(entry.site, name) == 0; });
+        if (at == drainSites.end()) at = drainSites.insert(drainSites.end(), DrainSiteStat{name, 0, 0});
+        ++at->count;
+        at->ns += static_cast<std::uint64_t>(waited);
+    }
     rethrowFailure();
     lock.unlock();
     if (trace != nullptr) trace->Add(DrainScopes[index], site, start, std::chrono::steady_clock::now());

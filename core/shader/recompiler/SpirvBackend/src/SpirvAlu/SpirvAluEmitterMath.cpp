@@ -1,6 +1,8 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "PipelineSpecialization.hpp"
+#include "RuntimeAbi.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrValue.hpp"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -1787,7 +1790,9 @@ std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, 
     if (!images || images->empty()) return fallback;
     auto normalized = ConstantBool(ctx.state, true);
     for (const auto image : *images) {
-        const auto flags = ctx.state.module.SpecializationConstant(TypeU32(ctx.state), PipelineSpecialization::NormalizedImageBase + image, 0u);
+        const auto flags = ctx.state.runtimeImageState
+            ? EmitAndConstant(ctx.state, Binary(ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), RuntimeImageDword(ctx.state, image, offsetof(RuntimeAbi::ResourceMetadata, flags) / sizeof(std::uint32_t)), ConstantU32(ctx.state, RuntimeAbi::ImageStateShift + 4u * PipelineSpecialization::ImageComponentBits)), 1u)
+            : ctx.state.module.SpecializationConstant(TypeU32(ctx.state), PipelineSpecialization::NormalizedImageBase + image, 0u);
         const auto bounded = Binary(ctx.state, spv::OpINotEqual, TypeBool(ctx.state), flags, ConstantU32(ctx.state, 0u));
         normalized = Binary(ctx.state, spv::OpLogicalAnd, TypeBool(ctx.state), normalized, bounded);
     }

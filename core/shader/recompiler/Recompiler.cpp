@@ -586,6 +586,7 @@ bool diskPlans() {
 
 bool sameLayout(const BindingLayout& left, const BindingLayout& right);
 void attachSubstitutes(CompiledVariant& variant);
+bool declaresAtomicLockTable(const SharedSpirv& spirv);
 
 struct ResourcePlanState {
     std::atomic<std::uint64_t> heldBytes{0};
@@ -612,7 +613,7 @@ std::atomic<std::uint64_t>& resourcePlanBudgetBytes() {
     static std::atomic<std::uint64_t> budget{[] {
         const char* value = std::getenv("APS5_RESOURCE_PLAN_MB");
         if (value != nullptr && *value != '\0') return static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u;
-        return std::uint64_t{0};
+        return std::uint64_t{512} << 20u;
     }()};
     return budget;
 }
@@ -874,7 +875,7 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
-    bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
+    bool registration = request.target.registrationModules && (request.shader.stage == ShaderStage::Fragment || request.shader.stage == ShaderStage::Compute);
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
     auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
@@ -892,6 +893,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.float64DenormPreserve = request.target.float64DenormPreserve;
     targetOptions.depthRangeRemap = request.target.depthRangeRemap;
     targetOptions.registrationModules = registration;
+    targetOptions.runtimeBufferFormats = registration && request.target.runtimeBufferFormats;
+    targetOptions.runtimeImageState = registration && request.target.runtimeImageState;
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
@@ -969,10 +972,14 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         program.Metadata().bindingLayoutComplete = false;
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
         targetOptions.registrationModules = false;
+        targetOptions.runtimeBufferFormats = false;
+        targetOptions.runtimeImageState = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
     if (!emitted.keptPastUnreachable.empty()) std::fprintf(stderr, "[spanned-wave] 0x%llx keeps spanned waves past an OpUnreachable (APS5_SPANNED_UNREACHABLE_STAYS%s); counting it as an exit would refuse: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), targetOptions.spannedUnreachableVerify ? ", verified as specialization-switch defaults" : "", emitted.keptPastUnreachable.c_str());
     result.registrationModule = registration;
+    result.runtimeBufferFormats = targetOptions.runtimeBufferFormats;
+    result.runtimeImageState = targetOptions.runtimeImageState;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics) result.meshBarycentrics = request.graphics->meshBarycentrics;
     result.layerReplaySafe = LayerReplaySafe(program);
     result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
@@ -1445,7 +1452,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
     }
     runOnce(*plan, [&] {
         try {
-            plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, substitutes, shaderImageMinLod, storageReadFormats);
+            plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, substitutes, shaderImageMinLod, storageReadFormats, variant.artifact.runtimeBufferFormats, variant.artifact.runtimeImageState);
         } catch (...) {
             plan->failure = std::current_exception();
         }
@@ -1533,8 +1540,9 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
 
 void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& result) {
     static const std::string list = [] { const char* text = std::getenv("APS5_DUMP_SPIRV"); return text ? std::string(text) : std::string(); }();
-    const auto words = result.spirv.Words();
-    if (list.empty() || words.empty()) return;
+    if (list.empty() || result.spirv.empty()) return;
+    const auto reading = result.spirv.Read();
+    const auto words = reading.words;
     char address[32];
     std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(request.shader.codeAddress));
     if (list != "all" && list.find(address) == std::string::npos) return;
@@ -1758,7 +1766,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
         result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
     }
-    if (declaresAtomicLockTable(artifact.spirv.Words())) {
+    if (declaresAtomicLockTable(artifact.spirv)) {
         for (std::uint32_t word = 0; word < PipelineSpecialization::AtomicLockTableWords; ++word) result.specialization.push_back({PipelineSpecialization::AtomicLockTableBase + word, 0u});
     }
     if (!artifact.stencilReferences.empty()) {
@@ -1797,6 +1805,22 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
     return left.descriptorSet == right.descriptorSet && left.firstBinding == right.firstBinding && left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes;
 }
 
+bool declaresAtomicLockTable(const SharedSpirv& spirv) {
+    if (spirv.empty()) return false;
+    const auto hash = spirv.ContentHash();
+    static PrimedSharedMutex mutex;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, bool> known;
+    {
+        std::shared_lock lock(mutex);
+        if (const auto found = known.find({hash.low, hash.high}); found != known.end()) return found->second;
+    }
+    const auto reading = spirv.Read();
+    const bool declared = declaresAtomicLockTable(reading.words);
+    std::unique_lock lock(mutex);
+    known.emplace(std::pair{hash.low, hash.high}, declared);
+    return declared;
+}
+
 void attachSubstitutes(CompiledVariant& variant) {
     const auto slots = variant.info.info.buffers.size();
     if (slots == 0u || variant.artifact.spirv.empty()) return;
@@ -1809,6 +1833,23 @@ void attachSubstitutes(CompiledVariant& variant) {
     variant.substitutes = table;
 }
 
+}
+
+void RetainLoadedSpirv(std::shared_ptr<const std::vector<std::uint32_t>> words) {
+    constexpr std::uint64_t budget = std::uint64_t{64} << 20u;
+    if (words == nullptr) return;
+    static std::mutex mutex;
+    static std::deque<std::shared_ptr<const std::vector<std::uint32_t>>> recent;
+    static std::uint64_t held = 0;
+    std::vector<std::shared_ptr<const std::vector<std::uint32_t>>> released;
+    std::lock_guard lock(mutex);
+    held += words->size() * sizeof(std::uint32_t);
+    recent.push_back(std::move(words));
+    while (held > budget && recent.size() > 1) {
+        held -= recent.front()->size() * sizeof(std::uint32_t);
+        released.push_back(std::move(recent.front()));
+        recent.pop_front();
+    }
 }
 
 SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
@@ -2794,13 +2835,22 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
-    if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
+    const bool runtimeFormats = handle.artifact->artifact.runtimeBufferFormats;
+    if (std::ranges::any_of(info.buffers, [&](const BufferResource& buffer) { return buffer.descriptorFormatted && !runtimeFormats; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});
     snapshot.images.assign(info.images.size(), {{}, 8u});
     snapshot.samplers.assign(info.samplers.size(), {{}, 4u});
     snapshot.userData.assign(RuntimeAbi::UserDataCapacity, 0u);
     snapshot.flattenedSrt.assign(1u, 0u);
+    std::uint32_t tables = 0;
+    for (const auto& image : info.images) {
+        if (image.table != NoTable) tables = std::max(tables, image.table + 1u);
+    }
+    for (const auto& sampler : info.samplers) {
+        if (sampler.table != NoTable) tables = std::max(tables, sampler.table + 1u);
+    }
+    snapshot.tables.tables.resize(tables);
     return std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, snapshot, true));
 }
 

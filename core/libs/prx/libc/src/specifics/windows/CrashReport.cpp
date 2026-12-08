@@ -649,6 +649,8 @@ void ReportThreadContext(const CONTEXT* context, DWORD threadId, const char* nam
     Report("  thread %lu '%s': rip ", static_cast<unsigned long>(threadId), name ? name : "");
     DescribeAddress(context->Rip, line, sizeof(line));
     Report("%s rsp 0x%016llx rbp 0x%016llx\n", line, static_cast<unsigned long long>(context->Rsp), static_cast<unsigned long long>(context->Rbp));
+    Report("    rdi 0x%016llx rbx 0x%016llx r12 0x%016llx r13 0x%016llx r14 0x%016llx r15 0x%016llx\n", static_cast<unsigned long long>(context->Rdi), static_cast<unsigned long long>(context->Rbx), static_cast<unsigned long long>(context->R12), static_cast<unsigned long long>(context->R13), static_cast<unsigned long long>(context->R14), static_cast<unsigned long long>(context->R15));
+    if (context->R15 != 0 && IsReadable(context->R15)) Report("    [r15] 0x%016llx\n", static_cast<unsigned long long>(*reinterpret_cast<const std::uint64_t*>(context->R15)));
     for (std::size_t depth = 0; depth < frameCount; ++depth) {
         DescribeAddress(frames[depth], line, sizeof(line));
         Report("    #%llu %s\n", static_cast<unsigned long long>(depth), line);

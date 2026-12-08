@@ -237,6 +237,113 @@ int Stalled(bool enabled) {
     return 0;
 }
 
+constexpr std::uint32_t SmallSide = 128;
+constexpr std::uint32_t LargeSide = Side;
+constexpr std::uint64_t SlotBytes = std::uint64_t{LargeSide} * LargeSide * 4u;
+constexpr std::uint32_t SmallImages = 16;
+constexpr std::uint32_t LargeImages = 32;
+
+std::array<std::uint32_t, 8> SizedDescriptor(std::uint64_t address, std::uint32_t side) {
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((side - 1u) & 3u) << 30u),
+        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+        0xfacu | (TileR64KBX << 20u) | (Type2D << 28u),
+        0u,
+        0u,
+        0u,
+        0u,
+    };
+}
+
+std::shared_ptr<StorageTexture> StoreSized(AgcDriver::VulkanDevice& device, std::uint64_t base, std::uint32_t slot, std::uint32_t side) {
+    const auto address = base + slot * SlotBytes;
+    const auto bytes = std::uint64_t{side} * side * 4u;
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto texture = SizedDescriptor(address, side);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    const std::span<const std::uint32_t> code(StoreCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = true;
+    const auto result = ShaderRecompiler::Recompile(request);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    }
+    device.WaitIdle();
+    StorageTexture::FlushPending(address, static_cast<std::size_t>(bytes), nullptr, "test");
+    device.WaitIdle();
+    return StorageTexture::FindLive(address, bytes);
+}
+
+int EvictWindow(bool window) {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
+    Require(_putenv_s("APS5_STORAGE_EVICT_WINDOW", window ? "256" : "1") == 0, "cannot set the eviction window");
+#else
+    Require(setenv("APS5_TEXTURE_CACHE_MIB", "32", 1) == 0, "cannot set the test cache budget");
+    Require(setenv("APS5_STORAGE_EVICT_WINDOW", window ? "256" : "1", 1) == 0, "cannot set the eviction window");
+#endif
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    constexpr std::uint32_t Slots = SmallImages + LargeImages;
+    std::vector<std::uint32_t> storage((Slots + 2u) * SlotBytes / 4u, 0u);
+    auto* texels = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(storage.data()) + Stride - 1u) & ~std::uintptr_t{Stride - 1u});
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(texels, static_cast<std::size_t>((Slots + 1u) * SlotBytes), true, true, true);
+    }
+    const auto release = [&] {
+        device->WaitIdle();
+        AgcDriver::Graphics::ClearCachedTextures(device->Device());
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(texels);
+    };
+    const auto cached = [&](std::uint32_t slot, std::uint32_t side) { return StorageTexture::FindLive(base + slot * SlotBytes, std::uint64_t{side} * side * 4u) != nullptr; };
+    try {
+        std::uint64_t smallHeld = 0;
+        for (std::uint32_t slot = 0; slot < SmallImages; ++slot) {
+            const auto image = StoreSized(*device, base, slot, SmallSide);
+            Require(image != nullptr, "small surface " + std::to_string(slot) + " has no cached storage image");
+            smallHeld = image->BudgetBytes();
+        }
+        std::uint64_t largeHeld = 0;
+        for (std::uint32_t slot = SmallImages; slot < Slots - 1u; ++slot) {
+            const auto image = StoreSized(*device, base, slot, LargeSide);
+            Require(image != nullptr, "large surface " + std::to_string(slot) + " has no cached storage image");
+            largeHeld = image->BudgetBytes();
+        }
+        Require(smallHeld * SmallImages == largeHeld && largeHeld * (LargeImages - 1u) + smallHeld * SmallImages == TestBudget, "the surfaces hold " + std::to_string(smallHeld) + " and " + std::to_string(largeHeld) + " bytes, not a set that fills the " + std::to_string(TestBudget >> 20u) + " MiB budget exactly");
+        for (std::uint32_t slot = 0; slot < Slots - 1u; ++slot) Require(cached(slot, slot < SmallImages ? SmallSide : LargeSide), "surface " + std::to_string(slot) + " left the cache before the budget was reached");
+        Require(StoreSized(*device, base, Slots - 1u, LargeSide) != nullptr, "the surface over the budget has no cached storage image");
+        for (std::uint32_t slot = 0; slot < SmallImages; ++slot) {
+            Require(cached(slot, SmallSide) == window, "small surface " + std::to_string(slot) + (window ? " was evicted although one large image of the same bytes was within the oldest " : " stayed cached although it was the least recently used under a window of 1: ") + (window ? "256" : "1"));
+        }
+        Require(cached(SmallImages, LargeSide) != window, std::string("the oldest large surface ") + (window ? "stayed cached although it was the one image that freed the needed bytes" : "was evicted under a window of 1"));
+        for (std::uint32_t slot = SmallImages + 1u; slot < Slots; ++slot) Require(cached(slot, LargeSide), "large surface " + std::to_string(slot) + " was evicted");
+        if (window) {
+            Require(StoreSized(*device, base, Slots, SmallSide) != nullptr, "the small surface over the budget has no cached storage image");
+            Require(cached(Slots, SmallSide), "the small surface over the budget is not cached");
+            for (std::uint32_t slot = 0; slot < SmallImages; ++slot) Require(cached(slot, SmallSide), "small surface " + std::to_string(slot) + " was evicted to make room for another small image although a large one was within the oldest 256");
+            Require(!cached(SmallImages + 1u, LargeSide), "the oldest large surface stayed cached when a small image needed room");
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    std::puts(window ? "storage cache eviction window tests passed" : "storage cache eviction window (least recently used) tests passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -244,6 +351,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--retained-batch") return RetainedBatch();
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
+        if (argc == 2 && std::string(argv[1]) == "--evict-window") return EvictWindow(true);
+        if (argc == 2 && std::string(argv[1]) == "--evict-lru") return EvictWindow(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         Require(argc == 1 || budgetOnly, "storage cache budget: unknown arguments");
 #ifdef _WIN32

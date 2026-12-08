@@ -109,7 +109,9 @@ void BoundThenNull(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto again = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound again", 0xffffffffu, mode);
     Require(again.pipeline == bound.pipeline, "the bound slot changed modules after a null V#");
     const auto reformatted = Run(device, code, marker, Descriptor(Input.data(), 1u, Format16UInt, InputBytes), "bound 16_UINT structured stride 128", 0xffffu, mode);
-    Require(reformatted.pipeline != bound.pipeline && reformatted.spirv != bound.spirv, "a bound slot with another format and stride shared the substitute's module");
+    const auto target = device.Target();
+    if (target.registrationModules && target.runtimeBufferFormats) Require(reformatted.pipeline == bound.pipeline && reformatted.spirv == bound.spirv, "with APS5_RUNTIME_BUFFER_FORMATS a bound slot with another format and stride made another module");
+    else Require(reformatted.pipeline != bound.pipeline && reformatted.spirv != bound.spirv, "a bound slot with another format and stride shared the substitute's module");
     const auto absentAfter = Run(device, code, marker, GameNull, "null V# after another format", 0xffffffffu, mode);
     Require(absentAfter.pipeline == bound.pipeline, "a null V# did not keep the first bound slot's substitute");
 }
@@ -119,7 +121,9 @@ void NullThenBound(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto& code = Codes[marker];
     const auto first = Run(device, code, marker, GameNull, "null V# before any bound slot", 0xffffffffu, mode);
     const auto bound = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound after null", 0xffffffffu, mode);
-    Require(first.pipeline != bound.pipeline, "a slot never seen bound did not specialize as absent");
+    const auto target = device.Target();
+    if (target.registrationModules && target.runtimeBufferFormats) Require(first.pipeline == bound.pipeline && first.spirv == bound.spirv, "with APS5_RUNTIME_BUFFER_FORMATS a null V# before any bound slot made another module than the bound slot");
+    else Require(first.pipeline != bound.pipeline, "a slot never seen bound did not specialize as absent");
     const auto repeated = Run(device, code, marker, GameNull, "same null V# after learning", 0xffffffffu, mode);
     Require(repeated.pipeline == bound.pipeline && repeated.spirv == bound.spirv, "the full-result memo retained the null module from before learning");
     const auto learned = Run(device, code, marker, ZeroNull, "zero V# after the slot was bound", 0xffffffffu, mode);

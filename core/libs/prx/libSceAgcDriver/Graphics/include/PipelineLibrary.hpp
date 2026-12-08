@@ -47,6 +47,8 @@ struct OptimizedPipeline {
 
 VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, std::shared_ptr<OptimizedPipeline>* optimized = nullptr, bool partsOnly = false, std::span<VkShaderModule> modules = {});
 
+std::array<std::uint64_t, 2> PipelineLibraryShaderPartDigests(const Context& context, const VkPipelineRenderingCreateInfoKHR& rendering, const PipelineLibraryKeys& keys);
+
 void WaitForOptimizedPipelines(VkDevice device);
 
 void ClearPipelineLibraries(VkDevice device);

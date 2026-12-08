@@ -26,6 +26,8 @@ struct SpirvTargetOptions {
     bool float64DenormPreserve = false;
     bool depthRangeRemap = false;
     bool registrationModules = false;
+    bool runtimeBufferFormats = false;
+    bool runtimeImageState = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;

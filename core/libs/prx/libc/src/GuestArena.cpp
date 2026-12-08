@@ -854,6 +854,10 @@ bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_
     return Arena::Get().OverlapsHostRegion(address, bytes);
 }
 
+std::size_t GuestArenaCollectableWhy_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().CollectableWhy(address, bytes);
+}
+
 std::size_t GuestArenaHostRegions_nid_no_patch(std::uintptr_t* regions, std::size_t capacity) {
     const auto& list = Arena::Get().HostRegions();
     for (std::size_t index = 0; index < list.size() && index < capacity; ++index) {
@@ -1109,7 +1113,10 @@ bool GuestArenaArmOwned_nid_no_patch(std::uintptr_t address, std::size_t bytes, 
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
     const auto first = address & ~std::uintptr_t{65535};
     const auto last = (address + bytes - 1) | std::uintptr_t{65535};
-    if (last == std::numeric_limits<std::uintptr_t>::max() || !Arena::Get().InUserWindow(reinterpret_cast<void*>(first), last + 1 - first) || Arena::Get().OverlapsHostRegion(first, last + 1 - first)) return false;
+    const auto& arena = Arena::Get();
+    const auto* pointer = reinterpret_cast<void*>(first);
+    const auto span = last + 1 - first;
+    if (last == std::numeric_limits<std::uintptr_t>::max() || !(arena.InUserWindow(pointer, span) || arena.InMapperWindow(pointer, span)) || arena.OverlapsHostRegion(first, span)) return false;
     return WindowsMappings::Get().ArmOwned(address, bytes, words, count, flags);
 #else
     static_cast<void>(address);

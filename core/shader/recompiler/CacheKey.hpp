@@ -379,6 +379,8 @@ private:
         append(key, value.depthRangeRemap);
         append(key, value.registrationModules);
         append(key, value.registrationWordLimit);
+        append(key, value.runtimeBufferFormats);
+        append(key, value.runtimeImageState);
         append(key, value.vertexSubgroups);
         append(key, value.tessellationEvaluationSubgroups);
         append(key, value.pixelWave32Subgroups);

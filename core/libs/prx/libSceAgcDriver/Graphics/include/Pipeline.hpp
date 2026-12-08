@@ -70,6 +70,8 @@ public:
     bool ReordersSamples() const { return Graphics::ReordersSamples(sampleOrder); }
     bool SampleLocationsEnabled() const { return sampleLocationsEnabled; }
     bool NarrowLibraryKeys() const { return narrowLibraryKeys; }
+    bool ClaimPrecompileRecord() { return !precompileRecorded.load(std::memory_order_relaxed) && !precompileRecorded.exchange(true); }
+    const std::array<std::uint64_t, 2>& LibraryPartDigests() const { return libraryParts; }
     VkFormat DepthFormat() const { return depthFormat; }
     bool DynamicRendering() const { return dynamicRendering; }
     std::uint32_t ColorSlotCount() const { return static_cast<std::uint32_t>(colorSlots.size()); }
@@ -113,6 +115,8 @@ private:
     bool depthBias = false;
     bool libraries = false;
     bool narrowLibraryKeys = false;
+    std::atomic<bool> precompileRecorded{false};
+    std::array<std::uint64_t, 2> libraryParts{};
     bool dynamicDepthBiasEnable = false;
     bool dynamicColorWriteMask = false;
     bool staticDiscard = false;

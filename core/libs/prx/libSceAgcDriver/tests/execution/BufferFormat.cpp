@@ -172,6 +172,7 @@ void Check() {
 }
 
 constexpr std::array<std::uint32_t, 5> SubwordWord3{0x31005facu, 0x31006facu, 0x3100bfacu, 0x3100cfacu, 0x31012facu};
+constexpr std::array<std::uint32_t, 5> SwappedSubwordWord3{0x31006facu, 0x31005facu, 0x3100cfacu, 0x3100bfacu, 0x31012facu};
 
 constexpr const char* SubwordNames[16] = {
     "buffer_load_format_x 8_UINT +1",
@@ -214,14 +215,14 @@ std::vector<std::uint32_t> SubwordCode() {
     return code;
 }
 
-void RunSubwordOffsets(AgcDriver::VulkanDevice& device) {
+ShaderRecompiler::PipelineIdentity RunSubwordOffsets(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 5>& words) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) std::copy(std::begin(Rows[tid]), std::end(Rows[tid]), &Input[tid * Inputs]);
     Output.fill(0xdeadbeefu);
-    std::vector<std::uint32_t> userData(8u + 4u * SubwordWord3.size(), 0u);
+    std::vector<std::uint32_t> userData(8u + 4u * words.size(), 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u), 0x31016facu);
     std::copy(output.begin(), output.end(), userData.begin() + 4);
-    for (std::size_t index = 0; index < SubwordWord3.size(); ++index) {
-        const auto descriptor = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u), SubwordWord3[index]);
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto descriptor = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u), words[index]);
         std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 8 + 4 * index);
     }
     static const auto program = SubwordCode();
@@ -238,9 +239,10 @@ void RunSubwordOffsets(AgcDriver::VulkanDevice& device) {
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+    return result.Identity();
 }
 
-void CheckSubwordOffsets() {
+void CheckSubwordOffsets(bool swapped) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const std::uint32_t word = Rows[tid][0];
         const auto u8 = [&](std::uint32_t offset) { return (word >> (offset * 8u)) & 0xffu; };
@@ -255,8 +257,17 @@ void CheckSubwordOffsets() {
             u8(1u), u8(2u),
             u8(2u), u8(3u),
         };
+        const std::array<std::uint32_t, 16> swappedExpected{
+            s8(1u), s8(2u), s8(3u),
+            u8(1u), u8(2u), u8(3u),
+            s16(1u), s16(2u), s16(3u),
+            u16(1u), u16(2u), u16(3u),
+            u8(1u), u8(2u),
+            u8(2u), u8(3u),
+        };
         for (std::uint32_t index = 0; index < expected.size(); ++index) {
-            Expect(tid, Output[tid * Results + index], expected[index], SubwordNames[index]);
+            const auto name = std::string(swapped ? "formats swapped: " : "") + SubwordNames[index];
+            Expect(tid, Output[tid * Results + index], swapped ? swappedExpected[index] : expected[index], name.c_str());
         }
     }
 }
@@ -269,8 +280,15 @@ int main() {
         if (!device) return VulkanTestSkipped;
         Run(*device);
         Check();
-        RunSubwordOffsets(*device);
-        CheckSubwordOffsets();
+        const auto first = RunSubwordOffsets(*device, SubwordWord3);
+        CheckSubwordOffsets(false);
+        const auto second = RunSubwordOffsets(*device, SwappedSubwordWord3);
+        CheckSubwordOffsets(true);
+        const auto target = device->Target();
+        if (target.registrationModules && target.runtimeBufferFormats) {
+            Require(first == second, "buffer format: with APS5_RUNTIME_BUFFER_FORMATS the same program built a different pipeline for other buffer formats");
+            std::puts("one pipeline served both buffer formats");
+        }
         std::puts("buffer format tests passed");
         return 0;
     } catch (const std::exception& error) {

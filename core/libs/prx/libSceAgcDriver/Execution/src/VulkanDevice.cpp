@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/PipelineServer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
@@ -361,7 +362,14 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
-void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
+std::vector<ShaderRecompiler::PipelineSpecializationConstant> ReplacedConstants(const std::array<std::uint32_t, 3>& base, bool storePages) {
+    std::vector<ShaderRecompiler::PipelineSpecializationConstant> replaced;
+    for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
+    if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
+    return replaced;
+}
+
+bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr, const VulkanDevice::ComputePipelineCreator* creator = nullptr, bool optional = false) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -375,8 +383,15 @@ void CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create,
     if (subgroupSize != 0) info.stage.pNext = &subgroup;
     info.layout = layout;
     auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : Graphics::PipelineCacheSynchronization::PipelineUseLock{};
-    check(create(device, cache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
+    const VkResult created = creator != nullptr ? (*creator)(info, pipeline) : create(device, cache, 1, &info, nullptr, pipeline);
+    if (optional && created == VK_PIPELINE_COMPILE_REQUIRED) return false;
+    check(created, "vkCreateComputePipelines");
     PerformanceCounters::CountPipeline();
+    return true;
+}
+
+bool StoreOffers(const Precompile::PipelineServer* server, const ShaderRecompiler::PipelineIdentity& identity) {
+    return server != nullptr && !identity.Empty() && server->Offers({identity.low, identity.high});
 }
 
 #ifdef _WIN32
@@ -495,6 +510,11 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    bool pushConstants = false;
+    std::uint64_t program = 0;
+    std::size_t words = 0;
+    std::atomic<std::uint64_t> lastUse{0};
+    std::atomic<std::uint64_t> uses{0};
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
@@ -691,6 +711,9 @@ struct VulkanDevice::State {
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool maintenance5 = false;
+    bool pipelineBinaries = false;
+    bool internalCacheDisabled = false;
+    std::unique_ptr<Precompile::PipelineServer> precompiled;
     bool fillModeNonSolid = false;
     bool wideLines = false;
     std::uint32_t srgbDecodeFormats = 0;
@@ -804,8 +827,12 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, std::shared_future<std::shared_ptr<ComputePipelineObjects>>> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
+    std::set<ComputePipelineKey> computePipelinesReleased;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
+    std::unordered_set<std::uint64_t> queuedGraphicsKeys;
+    std::unordered_set<std::uint64_t> prebuildingGraphicsKeys;
+    std::condition_variable prebuiltGraphicsKeysSettled;
     // The journal replay building this device's pipelines on its own threads; drained first at teardown.
     std::shared_ptr<Graphics::PipelineJournalReplay> journalReplay;
     std::atomic<bool> journalReplayPending{false};
@@ -1545,12 +1572,17 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     return result;
 }
 
-VulkanDevice::VulkanDevice(const PresentationWindow* window) : VulkanDevice(window, false) {}
+VulkanDevice::VulkanDevice(const PresentationWindow* window) : VulkanDevice(window, false, nullptr) {}
 
-VulkanDevice::VulkanDevice(CompileOnly) : VulkanDevice(nullptr, true) {}
+VulkanDevice::VulkanDevice(CompileOnly) : VulkanDevice(nullptr, true, nullptr) {}
 
-VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
+VulkanDevice::VulkanDevice(const PresentationWindow* window, PipelineBinaries binaries) : VulkanDevice(window, false, &binaries) {}
+
+VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, const PipelineBinaries* binaries) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
+    const auto storeDirectory = compileOnly ? std::filesystem::path() : Precompile::ServedStoreDirectory();
+    const PipelineBinaries storeBinaries{};
+    if (binaries == nullptr && !storeDirectory.empty()) binaries = &storeBinaries;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
 #ifdef _WIN32
@@ -2717,6 +2749,26 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     deviceInfo.pNext = &bdaFeatures;
     auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
+    VkPhysicalDevicePipelineBinaryFeaturesKHR binaryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    VkDevicePipelineBinaryInternalCacheControlKHR internalCacheControl{VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR};
+    if (binaries != nullptr && state->maintenance5) {
+        const auto support = Precompile::ReadDeviceIdentity(state->instanceProc, state->instance, selected).pipelineBinary;
+        if (support.extension && support.pipelineBinaries) {
+            state->pipelineBinaries = true;
+            binaryFeatures.pipelineBinaries = VK_TRUE;
+            binaryFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+            deviceInfo.pNext = &binaryFeatures;
+            deviceExtensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+            deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
+            deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
+        }
+        if (state->pipelineBinaries && binaries->disableInternalCache && support.internalCacheControl) {
+            state->internalCacheDisabled = true;
+            internalCacheControl.disableInternalCache = VK_TRUE;
+            internalCacheControl.pNext = deviceInfo.pNext;
+            deviceInfo.pNext = &internalCacheControl;
+        }
+    }
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
     state->shaderProfile = std::move(shaderProfile);
     if (compileOnly) return;
@@ -3034,6 +3086,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %.0f ms)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
     rdnaProbeShaders.reset();
+    if (!storeDirectory.empty()) state->precompiled = Precompile::PipelineServer::Open(storeDirectory, PrecompileIdentity(), BinaryDevice());
     // A device without a window is usually replaced by the window's device before the title draws
     // (Driver::AttachWindow): its replay starts at its first draw or dispatch instead, so the
     // journal is replayed once, on the device the title draws with.
@@ -3089,34 +3142,53 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
     }
+    const auto replay = [&](StoreUse use) -> std::optional<bool> {
+        std::promise<std::shared_ptr<ComputePipelineObjects>> building;
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
+            state->computePipelinesBuilding.emplace(key, building.get_future().share());
+        }
+        std::shared_ptr<ComputePipelineObjects> objects;
+        std::exception_ptr error;
+        try {
+            const auto context = graphicsContext();
+            const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+            const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+            objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay, false, nullptr, use);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (objects != nullptr) state->computePipelines.try_emplace(key, objects);
+            state->computePipelinesBuilding.erase(key);
+        }
+        if (error != nullptr) {
+            building.set_exception(error);
+            std::rethrow_exception(error);
+        }
+        const bool built = objects != nullptr;
+        building.set_value(std::move(objects));
+        if (!built) return std::nullopt;
+        return true;
+    };
+    auto use = StoreUse::ServeOrCompile;
+    if (StoreOffers(state->precompiled.get(), key.identity)) {
+        if (const auto served = replay(StoreUse::ServeOnly)) return *served;
+        use = StoreUse::SkipStore;
+    }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
-    std::promise<std::shared_ptr<ComputePipelineObjects>> building;
-    {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
-        state->computePipelinesBuilding.emplace(key, building.get_future().share());
-    }
-    std::shared_ptr<ComputePipelineObjects> objects;
-    std::exception_ptr error;
-    try {
-        const auto context = graphicsContext();
-        const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
-        const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
-    } catch (...) {
-        error = std::current_exception();
-    }
-    {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (objects != nullptr) state->computePipelines.try_emplace(key, objects);
-        state->computePipelinesBuilding.erase(key);
-    }
-    if (error != nullptr) {
-        building.set_exception(error);
-        std::rethrow_exception(error);
-    }
-    building.set_value(std::move(objects));
-    return true;
+    return replay(use).value_or(false);
+}
+
+void VulkanDevice::BuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, bool storePages, const ComputePipelineCreator& create) {
+    require(!state->compileOnly, "building a compute pipeline needs a full device");
+    ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
+    const auto context = graphicsContext();
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+    static_cast<void>(createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::Ahead, storePages, &create));
 }
 
 bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
@@ -3179,22 +3251,33 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
+        const auto prebuild = [&](StoreUse use) {
+            const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+            buildingAhead = true;
+            std::shared_ptr<ComputePipelineObjects> built;
+            try {
+                built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, use);
+            } catch (...) {
+                buildingAhead = false;
+                throw;
+            }
+            buildingAhead = false;
+            return built;
+        };
+        auto use = StoreUse::ServeOrCompile;
+        if (StoreOffers(state->precompiled.get(), key->identity)) {
+            if (prebuild(StoreUse::ServeOnly) != nullptr) {
+                settle(false);
+                return;
+            }
+            use = StoreUse::SkipStore;
+        }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
         if (HasComputePipeline(shader)) {
             settle(false);
             return;
         }
-        const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        buildingAhead = true;
-        std::shared_ptr<ComputePipelineObjects> built;
-        try {
-            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
-        } catch (...) {
-            buildingAhead = false;
-            throw;
-        }
-        buildingAhead = false;
-        settle(built == nullptr);
+        settle(prebuild(use) == nullptr);
     } catch (...) {
         settle(true);
         throw;
@@ -3906,6 +3989,19 @@ std::atomic<std::uint64_t> computePipelinesCreated{0};
 std::atomic<std::uint64_t> computePipelinesCreatedLocked{0};
 std::atomic<std::uint64_t> computePipelinesCreatedAhead{0};
 std::atomic<std::uint64_t> windowSelectDispatches{0};
+std::atomic<std::uint64_t> computePipelinesReleased{0};
+std::atomic<std::uint64_t> computePipelinesReleasedWords{0};
+std::atomic<std::uint64_t> computePipelinesRecreated{0};
+std::atomic<std::uint64_t> computePipelineClock{0};
+
+std::uint64_t ComputePipelineKeep() {
+    static const std::uint64_t keep = [] {
+        const char* text = std::getenv("APS5_COMPUTE_PIPELINE_KEEP");
+        if (text == nullptr || *text == '\0') return std::uint64_t{0};
+        return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10));
+    }();
+    return keep;
+}
 }
 
 std::uint64_t VulkanDevice::WindowSelectDispatches() {
@@ -3914,6 +4010,16 @@ std::uint64_t VulkanDevice::WindowSelectDispatches() {
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
     return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed)};
+}
+
+namespace {
+std::atomic<std::uint64_t> graphicsLibrariesQueued{0};
+std::atomic<std::uint64_t> graphicsLibrariesBuiltAhead{0};
+std::atomic<std::uint64_t> graphicsLibrariesTakenOver{0};
+}
+
+VulkanDevice::GraphicsLibraryVisits VulkanDevice::GraphicsLibraryVisitCounts() {
+    return {graphicsLibrariesQueued.load(std::memory_order_relaxed), graphicsLibrariesBuiltAhead.load(std::memory_order_relaxed), graphicsLibrariesTakenOver.load(std::memory_order_relaxed)};
 }
 
 VulkanDevice::CopyAliasing VulkanDevice::CopyAliasCounts() {
@@ -5134,6 +5240,16 @@ std::uint32_t VulkanDevice::VendorId() const {
     return state->properties.vendorID;
 }
 
+Precompile::DeviceIdentity VulkanDevice::PrecompileIdentity() const {
+    return Precompile::ReadDeviceIdentity(state->instanceProc, state->instance, state->physical);
+}
+
+Precompile::PipelineBinaryDevice VulkanDevice::BinaryDevice() const {
+    const auto bit = [](bool set, std::uint64_t value) { return set ? value : std::uint64_t{0}; };
+    const auto configuration = bit(state->pipelineBinaries, Precompile::ConfigurationPipelineBinaries) | bit(state->graphicsPipelineLibrary, Precompile::ConfigurationPipelineLibraries) | bit(state->maintenance5, Precompile::ConfigurationMaintenance5) | bit(state->robustBufferAccess2, Precompile::ConfigurationRobustBufferAccess2) | bit(state->computeFullSubgroups, Precompile::ConfigurationComputeFullSubgroups) | bit(state->pipelineExecutableInfo, Precompile::ConfigurationPipelineStatistics) | bit(state->internalCacheDisabled, Precompile::ConfigurationInternalCacheDisabled);
+    return {state->device, state->deviceProc, state->pipelineBinaries, configuration};
+}
+
 bool VulkanDevice::SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const {
     VkImageFormatProperties properties{};
     const auto query = state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
@@ -5177,6 +5293,21 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.depthRangeRemap = !state->depthRangeUnrestricted;
     target.fixedPushSlots = state->graphicsPipelineLibrary;
     target.registrationModules = state->graphicsPipelineLibrary;
+    static const std::uint32_t registrationWordLimit = [] {
+        const auto* value = std::getenv("APS5_REGISTRATION_WORD_LIMIT");
+        return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    if (registrationWordLimit != 0u) target.registrationWordLimit = registrationWordLimit;
+    static const bool runtimeBufferFormats = [] {
+        const auto* value = std::getenv("APS5_RUNTIME_BUFFER_FORMATS");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    target.runtimeBufferFormats = runtimeBufferFormats;
+    static const bool runtimeImageState = [] {
+        const auto* value = std::getenv("APS5_RUNTIME_IMAGE_STATE");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    target.runtimeImageState = runtimeImageState;
     target.robustBufferAccess2 = state->robustBufferAccess2;
     target.exactRobustLoads = state->exactRobustLoads;
     target.waveLdsMemoryBarriers = !state->subgroupControlBarriers;
@@ -5429,21 +5560,25 @@ void VulkanDevice::DepthExpandPass(const Graphics::DepthExpandPass& pass) {
     Graphics::RunDepthExpandPass(graphicsContext(), pass);
 }
 
-bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders) {
+bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, const Graphics::State* draw) {
     PerformanceTimer timing("Vulkan.GraphicsPipelinePrebuild");
     const auto context = graphicsContext();
     if (!context.graphicsPipelineLibrary || context.descriptorCache == nullptr) return false;
     Graphics::State state{};
+    if (draw != nullptr) {
+        state = *draw;
+    } else {
+        state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        state.color.format = VK_FORMAT_R8G8B8A8_UNORM;
+        state.color.exportIndex = 0;
+        state.colors.push_back(state.color);
+        state.hasColorTarget = true;
+        state.blend.colorWriteMask = 15;
+        state.blends.push_back(state.blend);
+        state.renderExtent = {1, 1};
+    }
     state.stages = stages;
-    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    state.color.format = VK_FORMAT_R8G8B8A8_UNORM;
-    state.color.exportIndex = 0;
-    state.colors.push_back(state.color);
-    state.hasColorTarget = true;
-    state.blend.colorWriteMask = 15;
-    state.blends.push_back(state.blend);
-    state.renderExtent = {1, 1};
     std::vector<Graphics::CompiledShader> group(shaders.begin(), shaders.end());
     if (group.size() == 1u) {
         const bool vertex = group.front().stage == ShaderRecompiler::ShaderStage::Fragment;
@@ -5467,22 +5602,87 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
     return Graphics::Pipeline::Prebuild(context, state, Graphics::VertexInputLayout{}, layouts.View(), group);
 }
 
-bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders) {
-    if (Graphics::DefersPipelineBuild(shaders)) return false;
+namespace {
+std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders, const Graphics::State* draw) {
     std::uint64_t key = 0xcbf29ce484222325ull;
-    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
+    const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
+    for (const auto& shader : shaders) mix(shader.program != nullptr ? shader.program->variantId : 0ull);
+    if (draw == nullptr) return key;
+    const auto& state = *draw;
+    mix(0x9e3779b97f4a7c15ull);
+    mix(state.pixelEarlyZ);
+    for (const auto mask : state.quadSampleMask) mix(mask);
+    mix(Graphics::DepthStencilTests(state));
+    mix(state.depth.has_value() ? static_cast<std::uint64_t>(state.depth->format) + 1u : 0u);
+    mix(state.samples);
+    mix(state.perSampleShading);
+    mix(state.mergedCoverage);
+    mix(state.truncatedCoverage);
+    mix(state.customSampleLocations);
+    mix(state.sampleLocationGrid);
+    if (state.customSampleLocations) {
+        for (const auto location : state.sampleLocations) mix(location);
+    }
+    mix(state.provokingVertexMode);
+    mix(Graphics::ViewportCount(state));
+    mix(state.polygonMode);
+    mix(std::bit_cast<std::uint32_t>(state.lineWidth));
+    mix(state.negativeOneToOne);
+    mix(state.depthClamp);
+    mix(state.conservativeRasterization);
+    mix(state.depthBias);
+    mix(state.meshLayerBase);
+    mix(state.meshLayerCount);
+    mix(state.stages.tessellation.has_value());
+    mix(state.rectList);
+    return key;
+}
+}
+
+bool VulkanDevice::QueueGraphicsLibrariesAhead(std::span<const Graphics::CompiledShader> shaders, const Graphics::State* draw) {
+    if (!state->graphicsPipelineLibrary || Graphics::DefersPipelineBuild(shaders)) return false;
+    const auto key = GraphicsLibrariesKey(shaders, draw);
     {
         std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
-        if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
+        if (state->prebuiltGraphicsKeys.count(key) != 0 || state->prebuildingGraphicsKeys.count(key) != 0 || !state->queuedGraphicsKeys.insert(key).second) return false;
     }
+    graphicsLibrariesQueued.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued, const Graphics::State* draw) {
+    if (Graphics::DefersPipelineBuild(shaders)) return false;
+    const auto key = GraphicsLibrariesKey(shaders, draw);
+    {
+        std::unique_lock keyLock(state->prebuiltGraphicsKeysMutex);
+        if (queued) {
+            if (state->queuedGraphicsKeys.erase(key) == 0) return false;
+            graphicsLibrariesBuiltAhead.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return state->prebuildingGraphicsKeys.count(key) == 0; });
+            if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
+            if (state->queuedGraphicsKeys.erase(key) != 0) graphicsLibrariesTakenOver.fetch_add(1, std::memory_order_relaxed);
+        }
+        state->prebuildingGraphicsKeys.insert(key);
+    }
+    const auto settle = [&] {
+        {
+            std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
+            state->prebuildingGraphicsKeys.erase(key);
+            state->prebuiltGraphicsKeys.insert(key);
+        }
+        state->prebuiltGraphicsKeysSettled.notify_all();
+    };
     bool built = false;
     try {
-        built = PrebuildGraphicsLibraries(stages, shaders);
+        built = PrebuildGraphicsLibraries(stages, shaders, draw);
     } catch (const std::exception& error) {
         APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
+    } catch (...) {
+        settle();
+        throw;
     }
-    std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
-    state->prebuiltGraphicsKeys.insert(key);
+    settle();
     return built;
 }
 
@@ -5869,6 +6069,130 @@ void reportRecipes() {
     }
 }
 
+struct ProgramDispatchUse {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint64_t> dispatches;
+    std::unordered_set<std::uint64_t> window;
+};
+
+ProgramDispatchUse& ProgramDispatchUses() {
+    static ProgramDispatchUse uses;
+    return uses;
+}
+
+void NoteProgramDispatch(std::uint64_t programAddress) {
+    auto& uses = ProgramDispatchUses();
+    std::lock_guard lock(uses.mutex);
+    ++uses.dispatches[programAddress];
+    uses.window.insert(programAddress);
+}
+
+std::string TakeProgramDispatchUse() {
+    auto& uses = ProgramDispatchUses();
+    std::lock_guard lock(uses.mutex);
+    std::size_t once = 0;
+    for (const auto& [program, count] : uses.dispatches) {
+        if (count == 1) ++once;
+    }
+    char text[384];
+    std::snprintf(text, sizeof(text), "%zu programs dispatched so far, %zu of them once only, %zu distinct in the last 1000 dispatches, %llu compute pipelines created, %llu released (%llu SPIR-V words), %llu created again after a release", uses.dispatches.size(), once, uses.window.size(), static_cast<unsigned long long>(computePipelinesCreated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(computePipelinesReleased.load(std::memory_order_relaxed)), static_cast<unsigned long long>(computePipelinesReleasedWords.load(std::memory_order_relaxed)), static_cast<unsigned long long>(computePipelinesRecreated.load(std::memory_order_relaxed)));
+    uses.window.clear();
+    return text;
+}
+
+struct VideoHeapSample {
+    std::int64_t usage;
+    std::int64_t tracked;
+};
+
+std::optional<VideoHeapSample> SampleVideoHeap(const Graphics::Context& context) {
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
+    const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
+    if (!heap) return std::nullopt;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
+    context.memoryProperties2(context.physical, &properties);
+    return VideoHeapSample{static_cast<std::int64_t>(reported.heapUsage[*heap]), static_cast<std::int64_t>(Graphics::MemoryAccounting::Tracked(context.device, *heap))};
+}
+
+constexpr std::size_t PipelineSizeClasses = 5;
+constexpr std::array<const char*, PipelineSizeClasses> PipelineSizeNames{"<=10K words", "<=100K words", "<=1M words", "<=4M words", ">4M words"};
+
+struct PipelineHeapUse {
+    struct Class {
+        std::uint64_t builds = 0;
+        std::uint64_t overlapped = 0;
+        std::uint64_t clean = 0;
+        std::int64_t cleanUnattributed = 0;
+        std::int64_t cleanGrowth = 0;
+    };
+    std::mutex mutex;
+    std::array<Class, PipelineSizeClasses> classes{};
+    std::uint64_t sampled = 0;
+    std::atomic<std::uint32_t> active{0};
+    std::atomic<std::uint64_t> starts{0};
+};
+
+PipelineHeapUse& PipelineHeapUses() {
+    static PipelineHeapUse uses;
+    return uses;
+}
+
+class PipelineBuildWatch {
+public:
+    PipelineBuildWatch(bool enabled, const Graphics::Context& context) : context(context), enabled(enabled) {
+        if (!enabled) return;
+        auto& uses = PipelineHeapUses();
+        activeAtStart = uses.active.fetch_add(1, std::memory_order_relaxed);
+        startsBefore = uses.starts.fetch_add(1, std::memory_order_relaxed);
+        before = SampleVideoHeap(context);
+    }
+    PipelineBuildWatch(const PipelineBuildWatch&) = delete;
+    PipelineBuildWatch& operator=(const PipelineBuildWatch&) = delete;
+    ~PipelineBuildWatch() {
+        if (enabled) PipelineHeapUses().active.fetch_sub(1, std::memory_order_relaxed);
+    }
+    void finish(std::size_t words, std::uint64_t programAddress) const {
+        if (!enabled || !before) return;
+        const auto after = SampleVideoHeap(context);
+        if (!after) return;
+        auto& uses = PipelineHeapUses();
+        const bool overlapped = activeAtStart != 0 || uses.active.load(std::memory_order_relaxed) > 1 || uses.starts.load(std::memory_order_relaxed) != startsBefore + 1;
+        const std::int64_t growth = after->usage - before->usage;
+        const std::int64_t unattributed = growth - (after->tracked - before->tracked);
+        constexpr std::array<std::size_t, PipelineSizeClasses - 1> limits{10000, 100000, 1000000, 4000000};
+        std::size_t size = 0;
+        while (size < limits.size() && words > limits[size]) ++size;
+        std::lock_guard lock(uses.mutex);
+        auto& use = uses.classes[size];
+        ++use.builds;
+        if (overlapped) ++use.overlapped;
+        else {
+            ++use.clean;
+            use.cleanUnattributed += unattributed;
+            use.cleanGrowth += growth;
+        }
+        if (words > 100000) AgcDriver::ProfilePrint_nid_no_patch("[pipeline-memory] program 0x%llx, %zu SPIR-V words: heap usage %+lld KiB, tracked allocations %+lld KiB, unattributed %+lld KiB, another build overlapped: %s\n", static_cast<unsigned long long>(programAddress), words, static_cast<long long>(growth / 1024), static_cast<long long>((after->tracked - before->tracked) / 1024), static_cast<long long>(unattributed / 1024), overlapped ? "yes" : "no");
+        if (++uses.sampled % 500 != 0) return;
+        std::string report;
+        char item[200];
+        for (std::size_t index = 0; index < PipelineSizeClasses; ++index) {
+            const auto& each = uses.classes[index];
+            if (each.builds == 0) continue;
+            std::snprintf(item, sizeof(item), " %s: %llu builds, %llu overlapped, over the %llu alone: heap usage %+.1f MiB, unattributed %+.1f MiB;", PipelineSizeNames[index], static_cast<unsigned long long>(each.builds), static_cast<unsigned long long>(each.overlapped), static_cast<unsigned long long>(each.clean), static_cast<double>(each.cleanGrowth) / (1024.0 * 1024.0), static_cast<double>(each.cleanUnattributed) / (1024.0 * 1024.0));
+            report += item;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[pipeline-memory] (cumulative) compute pipeline builds by SPIR-V size:%s\n", report.c_str());
+    }
+
+private:
+    const Graphics::Context& context;
+    bool enabled;
+    std::uint32_t activeAtStart = 0;
+    std::uint64_t startsBefore = 0;
+    std::optional<VideoHeapSample> before;
+};
+
 // The phases of one device call (APS5_PROFILE_DRAW): this call's rows (formatted only for a slow
 // call or a new [indirect] maximum) and the running totals of Dispatches(); `indirect` charges the
 // [indirect] rows too (cleared when a CPU-resolved indirect dispatch continues as a direct one).
@@ -5880,7 +6204,9 @@ struct DispatchTimer {
     std::array<double, DispatchRows> callMs{};
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point phaseStart;
-    DispatchTimer(bool profile, bool indirect, std::size_t spirvWords, std::uint64_t programAddress) : profile(profile), indirect(indirect), spirvWords(spirvWords), programAddress(programAddress), start(std::chrono::steady_clock::now()), phaseStart(start) {}
+    DispatchTimer(bool profile, bool indirect, std::size_t spirvWords, std::uint64_t programAddress) : profile(profile), indirect(indirect), spirvWords(spirvWords), programAddress(programAddress), start(std::chrono::steady_clock::now()), phaseStart(start) {
+        if (profile) NoteProgramDispatch(programAddress);
+    }
     void add(DispatchPhase which, double ms) {
         if (!profile) return;
         auto& d = Dispatches();
@@ -5919,6 +6245,7 @@ struct DispatchTimer {
             if (d.phaseTotals[row] != 0) report += " " + std::string(DispatchRowName(row)) + "=" + std::to_string(static_cast<long long>(d.phaseTotals[row] / 1000)) + "s";
         }
         AgcDriver::ProfilePrint_nid_no_patch("[dispatch] %llu dispatches, phase totals:%s\n", static_cast<unsigned long long>(d.profiledDispatches), report.c_str());
+        AgcDriver::ProfilePrint_nid_no_patch("[dispatch] programs: %s\n", TakeProgramDispatchUse().c_str());
     }
     // The call's end: the proc lookups it made, the slow-call report, the [indirect] hold
     // accounting (`indirectHold`: the call was an indirect dispatch, CPU-resolved or not) and line.
@@ -6420,6 +6747,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     auto& timer = *record.timer;
     const auto& context = *record.context;
     auto& resources = *record.resources;
+    if (record.objects != nullptr) noteComputePipelineUse(*record.objects);
     const auto arguments = record.arguments;
     const auto* argumentImport = record.argumentImport;
     const auto* limit = state->properties.limits.maxComputeWorkGroupCount;
@@ -6790,7 +7118,16 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
 // The module, pipeline layout and pipeline of a compute result over `setLayout` (the set layout
 // its bindings describe): what a dispatch or its preparation builds at the first use of a module,
 // and what the journal replay builds on its own threads before that use.
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin) {
+bool VulkanDevice::DeclaresStorePages(const ShaderRecompiler::RecompileResult& shader) {
+    const auto reading = shader.spirv.Read();
+    const auto words = reading.words;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
+        if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) return true;
+    }
+    return false;
+}
+
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, bool storePages, const ComputePipelineCreator* creator, StoreUse use) {
     PerformanceTimer timing("Vulkan.ComputePipeline");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
@@ -6799,12 +7136,14 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyModule = state->DeviceFunction<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
-    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto reading = shader.spirv.Read();
+    const auto words = reading.words;
+    objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     objects->resourcesLayout = setLayout;
-    const auto words = shader.spirv.Words();
-    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
-        if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
-    }
+    objects->storePages = DeclaresStorePages(shader);
+    objects->pushConstants = pushStages != 0;
+    objects->program = programAddress;
+    objects->words = shader.spirv.size();
     const bool scratchPool = shader.scratchPoolSlotDwords != 0;
     const bool split = shader.splitStateLanes != 0;
     const auto extraSet = [&](bool used) { return used || split ? state->workgroupMemoryLayout : VK_NULL_HANDLE; };
@@ -6817,7 +7156,9 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     layoutInfo.pPushConstantRanges = pushStages != 0 ? &push : nullptr;
     check(state->DeviceFunction<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(state->device, &layoutInfo, nullptr, &objects->layout), "vkCreatePipelineLayout");
     const VkPipelineCreateFlags pipelineFlags = computePipelineFlags();
-    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
+    require(!storePages || objects->storePages, "the module declares no StorePages specialization");
+    const auto replaced = storePages ? ReplacedConstants({}, true) : std::vector<ShaderRecompiler::PipelineSpecializationConstant>{};
+    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, replaced);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
     if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
@@ -6848,8 +7189,25 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+    const auto compile = state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+    ComputePipelineCreator served;
+    if (creator == nullptr && use != StoreUse::SkipStore && state->precompiled != nullptr) {
+        const auto identity = Graphics::DescribedPipelineIdentity(shader);
+        if (!identity.Empty()) {
+            const Precompile::ServedRequest request{{identity.low, identity.high}, {pushStages != 0, storePages}, shader.spirv.size(), programAddress};
+            served = [&, request](const VkComputePipelineCreateInfo& info, VkPipeline* pipeline) {
+                const VkResult stored = state->precompiled->Create(request, info, pipeline);
+                if (stored != VK_PIPELINE_COMPILE_REQUIRED || use == StoreUse::ServeOnly) return stored;
+                return compile(state->device, context.pipelineCache, 1, &info, nullptr, pipeline);
+            };
+            creator = &served;
+        }
+    }
+    if (use == StoreUse::ServeOnly && !served) return nullptr;
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
-    CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
+    const PipelineBuildWatch heapWatch(profile, context);
+    if (!CreateComputePipeline(state->device, compile, context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization, creator, use == StoreUse::ServeOnly)) return nullptr;
+    heapWatch.finish(shader.spirv.size(), programAddress);
     objects->destroyModule(objects->device, objects->module, nullptr);
     objects->module = VK_NULL_HANDLE;
     if (!state->probingFloatControls) {
@@ -6867,19 +7225,35 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     std::lock_guard lock(objects.splitMutex);
     const std::array<std::uint32_t, 4> key{base[0], base[1], base[2], storePages ? 1u : 0u};
     if (const auto found = objects.splitPipelines.find(key); found != objects.splitPipelines.end()) return found->second;
-    std::vector<ShaderRecompiler::PipelineSpecializationConstant> replaced;
-    for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
-    if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
-    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, replaced);
+    const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, ReplacedConstants(base, storePages));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const bool reported = profile && shader.spirv.size() > 100000;
     const auto start = std::chrono::steady_clock::now();
     if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), base[0], base[1], base[2], storePages ? ", store pages" : "");
-    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    const auto moduleReading = shader.spirv.Read();
+    VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, moduleReading.words.data(), moduleReading.words.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
+        const auto compile = state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+        ComputePipelineCreator served;
+        if (state->precompiled != nullptr) {
+            const auto identity = Graphics::DescribedPipelineIdentity(shader);
+            if (!identity.Empty()) {
+                const Precompile::ServedRequest request{{identity.low, identity.high}, {objects.pushConstants, storePages}, shader.spirv.size(), objects.program};
+                const bool stored = storePages && base == std::array<std::uint32_t, 3>{};
+                served = [&, request, stored](const VkComputePipelineCreateInfo& info, VkPipeline* created) {
+                    if (stored) {
+                        const VkResult result = state->precompiled->Create(request, info, created);
+                        if (result != VK_PIPELINE_COMPILE_REQUIRED) return result;
+                    } else {
+                        Precompile::PipelineServer::Miss(request, "a split dispatch is not stored");
+                    }
+                    return compile(state->device, context.pipelineCache, 1, &info, nullptr, created);
+                };
+            }
+        }
         if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
-        CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization);
+        CreateComputePipeline(state->device, compile, context.pipelineCache, module, objects.layout, computePipelineFlags(), computeStageFlags(shader), specialization.Info(), computeSubgroupSize(shader), &pipeline, context.pipelineCacheSynchronization, served ? &served : nullptr);
     } catch (...) {
         objects.destroyModule(objects.device, module, nullptr);
         throw;
@@ -6893,23 +7267,32 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     return pipeline;
 }
 
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, StoreUse use) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
-    std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
-    if (!pipelineKey.identity.Empty()) {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
-        if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
-        else state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+    std::optional<PipelineWaitClockPause> pause;
+    while (!pipelineKey.identity.Empty()) {
+        std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
+            if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
+            else state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+        }
+        if (!other.valid()) break;
+        if (!pause) pause.emplace();
+        if (auto built = other.get(); built != nullptr) return built;
     }
-    const PipelineWaitClockPause pause;
-    if (other.valid()) return other.get();
+    if (!pause) pause.emplace();
     const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
         if (pipelineKey.identity.Empty()) return built;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (built != nullptr) built = state->computePipelines.try_emplace(pipelineKey, built).first->second;
+            if (built != nullptr) {
+                const auto placed = state->computePipelines.try_emplace(pipelineKey, built);
+                built = placed.first->second;
+                if (placed.second && state->computePipelinesReleased.erase(pipelineKey) != 0) computePipelinesRecreated.fetch_add(1, std::memory_order_relaxed);
+            }
             state->computePipelinesBuilding.erase(pipelineKey);
         }
         if (error != nullptr) building.set_exception(error);
@@ -6918,13 +7301,59 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     };
     std::shared_ptr<ComputePipelineObjects> objects;
     try {
-        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
-        if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
+        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, false, nullptr, use);
+        if (objects != nullptr && Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
         finish(nullptr, std::current_exception());
         throw;
     }
     return finish(std::move(objects), nullptr);
+}
+
+void VulkanDevice::noteComputePipelineUse(ComputePipelineObjects& objects) {
+    const auto keep = ComputePipelineKeep();
+    if (keep == 0) return;
+    const auto clock = computePipelineClock.fetch_add(1, std::memory_order_relaxed) + 1;
+    objects.lastUse.store(clock, std::memory_order_relaxed);
+    objects.uses.fetch_add(1, std::memory_order_relaxed);
+    if (clock % std::max<std::uint64_t>(1, keep / 8) == 0) releaseIdleComputePipelines(keep);
+}
+
+void VulkanDevice::releaseIdleComputePipelines(std::uint64_t keep) {
+    std::vector<std::shared_ptr<ComputePipelineObjects>> idle;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        const auto now = computePipelineClock.load(std::memory_order_relaxed);
+        for (auto at = state->computePipelines.begin(); at != state->computePipelines.end();) {
+            const auto last = at->second->lastUse.load(std::memory_order_relaxed);
+            if (at->second->uses.load(std::memory_order_relaxed) != 0 && now > last && now - last > keep) {
+                state->computePipelinesReleased.insert(at->first);
+                idle.push_back(std::move(at->second));
+                at = state->computePipelines.erase(at);
+            } else {
+                ++at;
+            }
+        }
+    }
+    if (idle.empty()) return;
+    std::uint64_t words = 0;
+    std::size_t inFlight = 0;
+    for (const auto& objects : idle) {
+        words += objects->words;
+        if (objects.use_count() > 1) ++inFlight;
+    }
+    computePipelinesReleased.fetch_add(idle.size(), std::memory_order_relaxed);
+    computePipelinesReleasedWords.fetch_add(words, std::memory_order_relaxed);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto count = idle.size();
+    if (!profile) return;
+    const auto context = graphicsContext();
+    const auto before = SampleVideoHeap(context);
+    const auto start = std::chrono::steady_clock::now();
+    idle.clear();
+    const auto destroyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const auto after = SampleVideoHeap(context);
+    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-release] released %zu compute pipelines (%llu SPIR-V words, %zu still held by recorded work) in %.1f ms, heap usage %lld MiB before, %lld MiB after\n", count, static_cast<unsigned long long>(words), inFlight, destroyMs, before ? static_cast<long long>(before->usage >> 20) : -1ll, after ? static_cast<long long>(after->usage >> 20) : -1ll);
 }
 
 VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {

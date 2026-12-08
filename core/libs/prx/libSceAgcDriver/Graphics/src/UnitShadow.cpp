@@ -963,7 +963,23 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
     Stats().retiledBytes.fetch_add(bytes, std::memory_order_relaxed);
     // The resource cache's pending memos (fastRevalidate) must see the change of the surface's
     // source, as they see a write-back.
-    StorageTexture::BumpPendingSerial();
+    bool bumped = false;
+    std::uint64_t spanBegin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t spanEnd = 0;
+    for (const auto& [begin, end, slab] : ranges) {
+        if (end <= begin) continue;
+        spanBegin = std::min(spanBegin, begin);
+        spanEnd = std::max(spanEnd, end);
+        if (ranges.size() <= 32) {
+            StorageTexture::BumpPendingSerial(begin, end - begin);
+            bumped = true;
+        }
+    }
+    if (!bumped && spanEnd > spanBegin) {
+        StorageTexture::BumpPendingSerial(spanBegin, spanEnd - spanBegin);
+        bumped = true;
+    }
+    if (!bumped) StorageTexture::BumpPendingSerial();
 }
 
 void RetireShadow(VkDevice device, const HostImport& import, const std::function<bool(std::uint64_t, std::uint64_t)>& registered) {

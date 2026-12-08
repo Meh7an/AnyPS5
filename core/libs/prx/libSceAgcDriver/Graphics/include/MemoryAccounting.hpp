@@ -33,6 +33,7 @@ public:
     static void RetainPart(VkDevice device, VkDeviceMemory memory, VkDeviceSize bytes, bool retained) noexcept;
     static void ForgetDevice(VkDevice device) noexcept;
     static Snapshot Read(VkDevice device);
+    static VkDeviceSize Tracked(VkDevice device, std::uint32_t heap);
     static void Report(const Context& context, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, const StorageTextureBudgetSnapshot& storage) noexcept;
 };
 

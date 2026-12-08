@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "prx/libc/include/WindowsMappings.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <iostream>
@@ -1143,10 +1144,143 @@ void CheckKnownZeroMarks() {
     CloseHandle(section);
 }
 
+struct ZeroTail {
+    static constexpr std::size_t Page = 16384;
+    unsigned char* memory = static_cast<unsigned char*>(Mappings::Get().Reserve(nullptr, Bytes));
+
+    ZeroTail() {
+        Require(memory != nullptr, "cannot reserve zero page test memory");
+        Mappings::Get().Commit(memory, 2 * Page, PAGE_READWRITE, 2 * Page, true);
+        Mappings::Get().MapZero(memory + 2 * Page, Page);
+    }
+    ~ZeroTail() {
+        Mappings::Get().Reset(memory, Bytes);
+        VirtualFree(memory, 0, MEM_RELEASE);
+    }
+    void MapZeroAgain() {
+        Mappings::Get().MapZero(memory + 2 * Page, Page);
+    }
+    std::set<std::size_t> Collect(std::size_t begin, std::size_t count, std::size_t capacity = 32, bool clear = true, Collection mode = Collection::All) {
+        const auto address = reinterpret_cast<std::uintptr_t>(memory);
+        auto cursor = address + begin * Small;
+        const auto end = cursor + count * Small;
+        std::set<std::size_t> result;
+        while (cursor < end) {
+            std::array<void*, 32> pages{};
+            auto available = capacity;
+            Require(Mappings::Get().Collect(cursor, end - cursor, pages.data(), &available, clear, mode), "zero page collection failed");
+            for (std::size_t i = 0; i < available; ++i) result.insert((reinterpret_cast<std::uintptr_t>(pages[i]) - address) / Small);
+            if (available < capacity) break;
+            cursor = reinterpret_cast<std::uintptr_t>(pages[available - 1]) + Small;
+        }
+        return result;
+    }
+};
+
+void CheckMappedZeroCollect() {
+    auto& mappings = Mappings::Get();
+    ZeroTail tail;
+    constexpr auto Zero = std::size_t{8};
+    Require(tail.Collect(0, 12) == Pages(Zero, Zero + 4), "a zero page beside private memory was not reported once after its map");
+    Require(tail.Collect(0, 12).empty(), "a zero page was reported again");
+    tail.memory[Small] = 3;
+    Require(tail.Collect(0, 12) == Pages(1, 2), "a private write beside a zero page was lost or a zero page repeated");
+    tail.MapZeroAgain();
+    Require(tail.Collect(0, 12, 2) == Pages(Zero, Zero + 4), "a zero page mapped again was not reported through small output buffers");
+    Require(tail.Collect(0, 12).empty(), "small output buffers left a zero page reported");
+    tail.MapZeroAgain();
+    Require(tail.Collect(Zero + 2, 1) == Pages(Zero + 2, Zero + 3), "a collect inside a zero page reported other subpages");
+    Require(tail.Collect(0, 12) == std::set<std::size_t>({Zero, Zero + 1, Zero + 3}), "the rest of a zero page was lost after a partial collect");
+    tail.MapZeroAgain();
+    Require(tail.Collect(Zero, 4, 32, false) == Pages(Zero, Zero + 4) && tail.Collect(Zero, 4, 32, false) == Pages(Zero, Zero + 4), "a collect that keeps history cleared a zero page");
+    Require(tail.Collect(Zero, 4) == Pages(Zero, Zero + 4) && tail.Collect(Zero, 4).empty(), "a zero page was not cleared by a clearing collect");
+    tail.MapZeroAgain();
+    Require(tail.Collect(0, 12, 32, true, Collection::Armed).empty() && tail.Collect(0, 12, 32, true, Collection::Fresh).empty(), "an armed or fresh collect consumed or refused a zero page");
+    Require(tail.Collect(Zero, 4) == Pages(Zero, Zero + 4), "an armed or fresh collect cleared a zero page");
+    tail.MapZeroAgain();
+    mappings.Reset(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page);
+    mappings.Commit(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page, PAGE_READWRITE, ZeroTail::Page, true);
+    Require(tail.Collect(0, 12).empty(), "a replaced zero page was still reported");
+    tail.memory[2 * ZeroTail::Page + Small] = 1;
+    Require(tail.Collect(0, 12) == Pages(Zero + 1, Zero + 2), "a private page that replaced a zero page was not tracked");
+}
+
+void CheckMappedZeroReplacedByView() {
+    auto& mappings = Mappings::Get();
+    ZeroTail tail;
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a zero page was not reported before a view replaced it");
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, ZeroTail::Page, nullptr);
+    Require(section != nullptr, "cannot create the section that replaces a zero page");
+    mappings.ForgetSection(section);
+    mappings.Map(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page, section, 0, PAGE_READWRITE);
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a view mapped over a zero page was not reported as written");
+    Require(tail.Collect(0, 12).empty(), "a view mapped over a zero page was reported twice");
+    mappings.Reset(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page);
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+void CheckMappedZeroBackedWithData() {
+    auto& mappings = Mappings::Get();
+    ZeroTail tail;
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a zero page was not reported before data replaced it");
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, ZeroTail::Page, nullptr);
+    auto* source = static_cast<unsigned char*>(mappings.Reserve(nullptr, ZeroTail::Page));
+    Require(section != nullptr && source != nullptr, "cannot allocate the memory that backs a zero page with data");
+    mappings.ForgetSection(section);
+    mappings.Map(source, ZeroTail::Page, section, 0, PAGE_READWRITE);
+    std::fill(source, source + ZeroTail::Page, static_cast<unsigned char>(0x5a));
+    Require(tail.memory[2 * ZeroTail::Page] == 0, "the zero page is not zero before it is backed");
+    mappings.Map(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page, section, 0, PAGE_READWRITE);
+    Require(tail.memory[2 * ZeroTail::Page] == 0x5a && tail.memory[3 * ZeroTail::Page - 1] == 0x5a, "the zero page does not hold the data it was backed with");
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a zero page backed with data was not reported as written");
+    Require(tail.Collect(0, 12).empty(), "a zero page backed with data was reported twice");
+    mappings.Reset(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page);
+    mappings.Reset(source, ZeroTail::Page);
+    VirtualFree(source, 0, MEM_RELEASE);
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+void CheckMappedZeroCommittedWithData() {
+    auto& mappings = Mappings::Get();
+    ZeroTail tail;
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a zero page was not reported before memory was committed over it");
+    mappings.Reset(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page);
+    mappings.Commit(tail.memory + 2 * ZeroTail::Page, ZeroTail::Page, PAGE_READWRITE, ZeroTail::Page, true);
+    Require(tail.Collect(0, 12).empty(), "memory committed over a zero page reported writes nobody made");
+    std::fill(tail.memory + 2 * ZeroTail::Page, tail.memory + 3 * ZeroTail::Page, static_cast<unsigned char>(0x3c));
+    Require(tail.Collect(0, 12) == Pages(8, 12), "data written into memory committed over a zero page was not reported");
+}
+
+void CheckMappedZeroAfterProtection() {
+    auto& mappings = Mappings::Get();
+    ZeroTail tail;
+    Require(tail.Collect(0, 12) == Pages(8, 12), "a zero page was not reported before its protection changed");
+    tail.MapZeroAgain();
+    mappings.SetProtection(reinterpret_cast<std::uintptr_t>(tail.memory) + 2 * ZeroTail::Page, ZeroTail::Page, PAGE_READONLY);
+    std::array<void*, 32> pages{};
+    std::size_t count = pages.size();
+    Require(!mappings.Collect(reinterpret_cast<std::uintptr_t>(tail.memory), 12 * Small, pages.data(), &count, true), "a zero page whose protection changed was still collected");
+}
+
+void CheckMappedZeroKillSwitch() {
+    ZeroTail tail;
+    std::array<void*, 32> pages{};
+    std::size_t count = pages.size();
+    Require(!Mappings::Get().Collect(reinterpret_cast<std::uintptr_t>(tail.memory), 12 * Small, pages.data(), &count, true), "a zero page was collected with its switch set");
+}
+
 int main(int argc, char** argv) {
     auto* handler = AddVectoredExceptionHandler(1, HandleWrite);
     try {
         Require(handler != nullptr, "cannot install test handler");
+        if (argc > 1 && std::string(argv[1]) == "--no-zero-page") {
+            CheckMappedZeroKillSwitch();
+            std::cout << "Windows zero page switch tests passed\n";
+            RemoveVectoredExceptionHandler(handler);
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "--verify-direct") {
             CheckVerifiedPrivateCollect();
             std::cout << "Windows verified private collect tests passed\n";
@@ -1184,6 +1318,11 @@ int main(int argc, char** argv) {
         CheckKnownZeroFirstReads();
         CheckKnownZeroMarks();
         CheckResidentRunNoAccessTransitions();
+        CheckMappedZeroCollect();
+        CheckMappedZeroReplacedByView();
+        CheckMappedZeroBackedWithData();
+        CheckMappedZeroCommittedWithData();
+        CheckMappedZeroAfterProtection();
         std::cout << "Windows deferred write-watch tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

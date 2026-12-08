@@ -203,6 +203,10 @@ struct Observation {
     std::uint64_t generation = 0;
 };
 Observation Observe(std::uint64_t address, std::size_t bytes);
+enum class WatchGap : std::size_t { Outside, UserUncovered, MapperUncovered, HostRegion, Covered, Count };
+WatchGap WatchGapOf(std::uint64_t address, std::size_t bytes);
+std::size_t ComparedPagesIn(std::uint64_t address, std::size_t bytes);
+std::size_t CollectableWhyOf(std::uint64_t address, std::size_t bytes);
 void SetObservationHookForTest(void (*hook)(int point));
 // The tracker's current generation (every collect and MarkWritten bumps it): a stamp taken after
 // a set of driver stores, for UnchangedSinceCollected to compare against later. Read under the

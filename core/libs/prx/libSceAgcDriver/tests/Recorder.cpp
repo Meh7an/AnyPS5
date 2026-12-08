@@ -10250,6 +10250,12 @@ bool pendingUnmappedTests(const Device& device, Recorder& recorder) {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + surfaceBytes}}};
     Require(StorageTexture::AnyPendingOverlaps(span), "(u) the cleared image has no results pending");
     {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> spans{{{address + surfaceBytes + 0x100000, address + surfaceBytes + 0x101000}, {address, address + surfaceBytes}, {address + surfaceBytes - 16, address + surfaceBytes + 16}, {address + surfaceBytes, address + surfaceBytes}}};
+        std::vector<bool> mask;
+        Require(StorageTexture::PendingOverlapMask(spans, mask) && mask.size() == 4 && !mask[0] && mask[1] && mask[2] && !mask[3], "(u) the range mask did not name exactly the ranges the pending image overlaps");
+        Require(!StorageTexture::PendingOverlapMask(std::span(spans).first(1), mask) && mask.size() == 1 && !mask[0], "(u) the range mask named a range no pending image overlaps");
+    }
+    {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);
     }
@@ -18977,7 +18983,13 @@ bool discardPendingCoveredTests(const Device& device, Recorder& recorder) {
         draw(imageB, {{1.0f, 1.0f, 1.0f, 1.0f}});
         Require(pendingOver(address + surfaceBytes, address + bytes), where + ": B's results are not pending");
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> covered{{{address + surfaceBytes, address + surfaceBytes + unit + unit / 2}}};
+        const auto movesSince = StorageTexture::PendingSerial();
         Require(StorageTexture::DiscardPendingCovered(covered, nullptr) == 1, where + ": B's unit inside the range was not dropped");
+        Require(StorageTexture::PendingSerial() != movesSince, where + ": the drop did not move the pending serial");
+        Require(!StorageTexture::PendingUnchangedOver(movesSince, covered[0].first, 1), where + ": the drop did not record the first byte of the covered range");
+        Require(!StorageTexture::PendingUnchangedOver(movesSince, covered[0].second - 1u, 1), where + ": the drop did not record the last byte of the covered range");
+        Require(StorageTexture::PendingUnchangedOver(movesSince, covered[0].first - 1u, 1), where + ": the drop recorded the byte before the covered range");
+        Require(StorageTexture::PendingUnchangedOver(movesSince, covered[0].second, 1), where + ": the drop recorded the byte after the covered range");
         Require(!pendingOver(address + surfaceBytes, address + surfaceBytes + unit), where + ": the unit wholly inside the range is still pending");
         Require(pendingOver(address + surfaceBytes + unit, address + surfaceBytes + 2 * unit), where + ": the unit the range ends inside was dropped");
         Require(pendingOver(address + surfaceBytes + 2 * unit, address + surfaceBytes + 3 * unit) && pendingOver(address + surfaceBytes + 3 * unit, address + bytes), where + ": the units past the range were dropped");
@@ -19007,6 +19019,25 @@ bool discardPendingCoveredTests(const Device& device, Recorder& recorder) {
         recorder.Submit();
         device.WaitQueue();
         recorder.Sync();
+    }
+    {
+        const std::string where = what + ", a fill over exactly one image";
+        recorder.Sync();
+        std::memset(memory, 0x55, bytes);
+        auto imageA = StorageTexture::Create(context, detiler, resourceA, 0);
+        auto imageB = StorageTexture::Create(context, detiler, resourceB, 0);
+        draw(imageA, {{1.0f, 1.0f, 1.0f, 1.0f}});
+        draw(imageB, {{1.0f, 1.0f, 1.0f, 1.0f}});
+        Require(pendingOver(address, address + surfaceBytes) && pendingOver(address + surfaceBytes, address + bytes), where + ": the results are not pending");
+        const auto movesSince = StorageTexture::PendingSerial();
+        Require(StorageTexture::DiscardPendingInside(address + surfaceBytes, surfaceBytes) == 1, where + ": B was not dropped");
+        Require(StorageTexture::PendingSerial() != movesSince, where + ": the drop did not move the pending serial");
+        Require(!StorageTexture::PendingUnchangedOver(movesSince, address + surfaceBytes, 1), where + ": the drop did not record the first byte of the fill range");
+        Require(!StorageTexture::PendingUnchangedOver(movesSince, address + bytes - 1u, 1), where + ": the drop did not record the last byte of the fill range");
+        Require(StorageTexture::PendingUnchangedOver(movesSince, address + surfaceBytes - 1u, 1), where + ": the drop recorded the byte before the fill range");
+        Require(StorageTexture::PendingUnchangedOver(movesSince, address + bytes, 1), where + ": the drop recorded the byte after the fill range");
+        Require(pendingOver(address, address + surfaceBytes) && !pendingOver(address + surfaceBytes, address + bytes), where + ": A was dropped or B is still pending");
+        static_cast<void>(storeAll());
     }
     std::cout << "proven-overwrite discard: ok\n";
     return true;

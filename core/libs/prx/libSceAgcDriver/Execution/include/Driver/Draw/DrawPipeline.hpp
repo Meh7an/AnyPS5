@@ -150,6 +150,12 @@ private:
     std::array<std::uint64_t, static_cast<std::size_t>(DrainReason::Count)> drains{};
     std::array<std::uint64_t, static_cast<std::size_t>(DrainReason::Count)> drainWaitNs{};
     std::array<std::uint64_t, 257> drainOpcodes{};
+    struct DrainSiteStat {
+        const char* site;
+        std::uint64_t count;
+        std::uint64_t ns;
+    };
+    std::vector<DrainSiteStat> drainSites;
     std::array<std::atomic<std::uint64_t>, 257> drainRequests{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(DrainReason::Count)> reasonRequests{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(CommitKind::Count)> kindCommits{};

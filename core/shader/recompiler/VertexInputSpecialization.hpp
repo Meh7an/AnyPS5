@@ -25,7 +25,8 @@ inline SharedSpirv SpecializeVertexInputTypes(const CompiledShaderArtifact& arti
 }
 
 inline void PrepareVertexInputSpecialization(CompiledShaderArtifact& artifact) {
-    const auto& source = artifact.spirv.Words();
+    const auto reading = artifact.spirv.Read();
+    const auto source = reading.words;
     if (source.size() < 5u || source[0] != spv::MagicNumber) throw std::runtime_error("invalid vertex specialization module");
     std::map<std::uint32_t, std::uint32_t> locations;
     std::map<std::vector<std::uint32_t>, std::uint32_t> types;

@@ -262,6 +262,50 @@ int CheckHostRegion() {
     std::puts("page states of host regions in the guest arena follow protection changes");
     return 0;
 }
+
+bool CheckMapperWindow() {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &size, &error);
+    if (error != 0 || size < 2 * ChunkGuestBytes) {
+        std::puts("mapper window case skipped: the guest arena has no mapper window here");
+        return false;
+    }
+    auto* block = reinterpret_cast<std::byte*>(base + size - 2 * ChunkGuestBytes);
+    GuestArena::GuestArenaCommit_nid_postfix(block, Unit, PAGE_READWRITE, Unit);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, Unit, true, true, true);
+    }
+    Require(Accessible(block, Unit, true) && Accessible(block, Unit, true), "a committed mapper window page is inaccessible");
+    Require(!Accessible(block + Unit, Unit) && !Accessible(block + Unit, Unit), "a reserved mapper window page is accessible");
+    const auto protect = [&](bool writable) {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(block, Unit, true, writable, true, [&] {
+            const DWORD protection = writable ? PAGE_READWRITE : PAGE_READONLY;
+            DWORD previous = 0;
+            Require(VirtualProtect(block, Unit, protection, &previous) != 0, "cannot protect the mapper window fixture");
+            GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(block), Unit, protection);
+        });
+    };
+    protect(false);
+    Require(Accessible(block, Unit) && !Accessible(block, Unit, true), "a read-only mapper window page kept its cached write access");
+    protect(true);
+    Require(Accessible(block, Unit, true), "a mapper window page made writable again was not seen writable");
+    GuestArena::GuestArenaReset_nid_postfix(block, Unit);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(block), Unit);
+    Require(!Accessible(block, Unit), "a decommitted mapper window page stayed readable");
+    GuestArena::GuestArenaCommit_nid_postfix(block, Unit, PAGE_READWRITE, Unit);
+    Require(Accessible(block, Unit, true), "a recommitted mapper window page stayed inaccessible");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block);
+    }
+    GuestArena::GuestArenaReset_nid_postfix(block, Unit);
+    std::puts("page-state mapper window commit, protection and decommit invalidation passed");
+    return true;
+}
 }
 
 int main(int argc, char** argv) {
@@ -270,6 +314,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--host-region") return CheckHostRegion();
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
+        else if (argc == 2 && std::string_view(argv[1]) == "--mapper-window") return CheckMapperWindow() ? 0 : 77;
         else CheckBoundaries();
         return 0;
     } catch (const std::exception& error) {

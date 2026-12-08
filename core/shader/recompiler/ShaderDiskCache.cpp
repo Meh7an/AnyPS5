@@ -45,6 +45,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <zstd.h>
 
 namespace ShaderRecompiler {
 
@@ -285,6 +286,117 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
 }
 static_assert(sizeof(FileHeader) == 48 && std::is_trivially_copyable_v<FileHeader>);
 
+constexpr std::uint32_t PackedZstd = 1u;
+constexpr int PackLevel = 3;
+constexpr std::uint64_t LargestUnpackedBytes = std::uint64_t{1} << 31u;
+
+std::atomic<std::uint64_t> deferredLoads{0};
+std::atomic<std::uint64_t> deferredLoadedBytes{0};
+std::atomic<std::int64_t> deferredLiveBytes{0};
+
+bool packBytes(std::span<const std::byte> raw, std::vector<std::byte>& out) {
+    if (raw.empty()) return true;
+    const auto offset = out.size();
+    const auto bound = ZSTD_compressBound(raw.size());
+    out.resize(offset + bound);
+    ZSTD_CCtx* context = ZSTD_createCCtx();
+    if (context == nullptr) {
+        out.resize(offset);
+        return false;
+    }
+    ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, PackLevel);
+    ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
+    const auto written = ZSTD_compress2(context, out.data() + offset, bound, raw.data(), raw.size());
+    ZSTD_freeCCtx(context);
+    if (ZSTD_isError(written)) {
+        out.resize(offset);
+        return false;
+    }
+    out.resize(offset + written);
+    return true;
+}
+
+bool unpackBytes(std::span<const std::byte> packed, std::span<std::byte> raw) {
+    if (raw.empty()) return packed.empty();
+    const auto written = ZSTD_decompress(raw.data(), raw.size(), packed.data(), packed.size());
+    return !ZSTD_isError(written) && written == raw.size();
+}
+
+void shuffleWords(std::span<const std::uint32_t> words, std::vector<std::byte>& planes) {
+    const auto count = words.size();
+    planes.resize(count * sizeof(std::uint32_t));
+    for (std::size_t plane = 0; plane < sizeof(std::uint32_t); ++plane) {
+        auto* out = planes.data() + plane * count;
+        const auto shift = static_cast<std::uint32_t>(plane * 8u);
+        for (std::size_t index = 0; index < count; ++index) out[index] = static_cast<std::byte>(words[index] >> shift);
+    }
+}
+
+void unshuffleWords(std::span<const std::byte> planes, std::span<std::uint32_t> words) {
+    const auto count = words.size();
+    const auto* first = planes.data();
+    const auto* second = first + count;
+    const auto* third = second + count;
+    const auto* fourth = third + count;
+    for (std::size_t index = 0; index < count; ++index) {
+        words[index] = static_cast<std::uint32_t>(first[index]) | (static_cast<std::uint32_t>(second[index]) << 8u) | (static_cast<std::uint32_t>(third[index]) << 16u) | (static_cast<std::uint32_t>(fourth[index]) << 24u);
+    }
+}
+
+bool packWords(std::span<const std::uint32_t> words, std::vector<std::byte>& out) {
+    std::vector<std::byte> planes;
+    shuffleWords(words, planes);
+    return packBytes(planes, out);
+}
+
+bool unpackWords(std::span<const std::byte> packed, std::span<std::uint32_t> words) {
+    std::vector<std::byte> planes(words.size() * sizeof(std::uint32_t));
+    if (!unpackBytes(packed, planes)) return false;
+    unshuffleWords(planes, words);
+    return true;
+}
+
+void releasePages(std::span<const std::byte> bytes) noexcept {
+    if (bytes.empty()) return;
+#ifdef _WIN32
+    VirtualUnlock(const_cast<std::byte*>(bytes.data()), bytes.size());
+#else
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const auto first = reinterpret_cast<std::uintptr_t>(bytes.data());
+    const auto begin = first / page * page;
+    madvise(reinterpret_cast<void*>(begin), first + bytes.size() - begin, MADV_DONTNEED);
+#endif
+}
+
+SharedSpirv::Loaded loadDeferredWords(std::span<const std::byte> packed, std::size_t count) {
+    auto words = std::make_unique<std::vector<std::uint32_t>>(count);
+    if (!unpackWords(packed, *words)) return nullptr;
+    const auto bytes = static_cast<std::int64_t>(count * sizeof(std::uint32_t));
+    deferredLoads.fetch_add(1, std::memory_order_relaxed);
+    deferredLoadedBytes.fetch_add(static_cast<std::uint64_t>(bytes), std::memory_order_relaxed);
+    deferredLiveBytes.fetch_add(bytes, std::memory_order_relaxed);
+    return SharedSpirv::Loaded(words.release(), [bytes](const std::vector<std::uint32_t>* value) {
+        deferredLiveBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        delete value;
+    });
+}
+
+class MappedSpirvSource final : public SpirvSource {
+public:
+    MappedSpirvSource(std::shared_ptr<const void> owner, std::span<const std::byte> packed, std::size_t count) : owner(std::move(owner)), packed(packed), count(count) {}
+
+    [[nodiscard]] SharedSpirv::Loaded Load() const override {
+        auto words = loadDeferredWords(packed, count);
+        releasePages(packed);
+        return words;
+    }
+
+private:
+    std::shared_ptr<const void> owner;
+    std::span<const std::byte> packed;
+    std::size_t count;
+};
+
 class Writer {
 public:
     explicit Writer(std::vector<std::byte>& out) : out(out) {}
@@ -412,6 +524,16 @@ public:
         const auto count = Count(1);
         flags.clear();
         for (std::size_t i = 0; i < count; ++i) flags.push_back(Get<bool>());
+    }
+
+    [[nodiscard]] std::span<const std::byte> Bytes(std::uint64_t count) {
+        if (!ok || count > bytes.size() - position) {
+            ok = false;
+            return {};
+        }
+        const auto taken = bytes.subspan(position, static_cast<std::size_t>(count));
+        position += static_cast<std::size_t>(count);
+        return taken;
     }
 
     void Text(std::string& text) {
@@ -571,6 +693,8 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.runtimeImageCount);
     writer.Values(std::span<const std::uint32_t>(result.runtimeImageResources));
     writer.Value(result.registrationModule);
+    writer.Value(result.runtimeBufferFormats);
+    writer.Value(result.runtimeImageState);
     writer.List(result.vertexInputPatches, [](Writer& out, const VertexInputPatch& patch) {
         out.Value(patch.location);
         out.Value(patch.word);
@@ -641,6 +765,8 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.runtimeImageCount);
     reader.Values(result.runtimeImageResources);
     reader.Value(result.registrationModule);
+    reader.Value(result.runtimeBufferFormats);
+    reader.Value(result.runtimeImageState);
     reader.List(result.vertexInputPatches, 20, [](Reader& in, VertexInputPatch& patch) {
         in.Value(patch.location);
         in.Value(patch.word);
@@ -1493,6 +1619,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
+    "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
 const std::vector<std::byte>& switchKey() {
@@ -1517,17 +1644,18 @@ std::string hex(std::uint64_t value) {
     return text;
 }
 
-std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const std::byte> payload) {
+std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const std::byte> payload, std::span<const std::byte> trailer = {}) {
     const FileHeader header{FileMagic, FormatVersion, SourceVersion(), key.size(), payload.size(), HashBytes(key), HashBytes(payload)};
     const auto payloadOffset = PayloadOffset(key.size());
-    std::vector<std::byte> file(payloadOffset + payload.size());
+    std::vector<std::byte> file(payloadOffset + payload.size() + trailer.size());
     std::memcpy(file.data(), &header, sizeof(header));
     std::memcpy(file.data() + sizeof(header), key.data(), key.size());
     if (!payload.empty()) std::memcpy(file.data() + payloadOffset, payload.data(), payload.size());
+    if (!trailer.empty()) std::memcpy(file.data() + payloadOffset + payload.size(), trailer.data(), trailer.size());
     return file;
 }
 
-LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload) {
+LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload, std::span<const std::byte>* trailer = nullptr) {
     if (file.size() < sizeof(FileHeader)) return LoadStatus::Rejected;
     FileHeader header;
     std::memcpy(&header, file.data(), sizeof(header));
@@ -1535,16 +1663,44 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
     const auto body = file.size() - sizeof(header);
     if (header.keyBytes > body) return LoadStatus::Rejected;
     const auto payloadOffset = PayloadOffset(static_cast<std::size_t>(header.keyBytes));
-    if (payloadOffset > file.size() || header.payloadBytes != file.size() - payloadOffset) return LoadStatus::Rejected;
+    if (payloadOffset > file.size() || header.payloadBytes > file.size() - payloadOffset) return LoadStatus::Rejected;
+    const auto payloadBytes = static_cast<std::size_t>(header.payloadBytes);
+    if (trailer == nullptr && payloadBytes != file.size() - payloadOffset) return LoadStatus::Rejected;
     const auto storedKey = file.subspan(sizeof(header), static_cast<std::size_t>(header.keyBytes));
     const auto padding = file.subspan(sizeof(header) + storedKey.size(), payloadOffset - sizeof(header) - storedKey.size());
     if (std::ranges::any_of(padding, [](std::byte value) { return value != std::byte{0}; })) return LoadStatus::Rejected;
-    payload = file.subspan(payloadOffset);
+    payload = file.subspan(payloadOffset, payloadBytes);
+    if (trailer != nullptr) *trailer = file.subspan(payloadOffset + payloadBytes);
     if (HashBytes(storedKey) != header.keyHash) return LoadStatus::Rejected;
     if (storedKey.size() != key.size() || !std::equal(storedKey.begin(), storedKey.end(), key.begin())) return LoadStatus::KeyMismatch;
     if (HashBytes(payload) != header.payloadHash) return LoadStatus::Rejected;
     return LoadStatus::Loaded;
 }
+
+bool packPayload(std::span<const std::byte> raw, std::vector<std::byte>& payload) {
+    Writer writer(payload);
+    writer.Value(PackedZstd);
+    writer.Value<std::uint64_t>(raw.size());
+    return packBytes(raw, payload);
+}
+
+bool unpackPayload(std::span<const std::byte> payload, std::vector<std::byte>& raw) {
+    Reader reader(payload);
+    const auto method = reader.Get<std::uint32_t>();
+    const auto bytes = reader.Get<std::uint64_t>();
+    if (!reader.Ok() || method != PackedZstd || bytes > LargestUnpackedBytes) return false;
+    raw.resize(static_cast<std::size_t>(bytes));
+    return unpackBytes(reader.Bytes(reader.Remaining()), raw);
+}
+
+std::vector<std::byte> wrapWords(std::span<const std::byte> key, std::span<const std::uint32_t> words) {
+    std::vector<std::byte> planes;
+    shuffleWords(words, planes);
+    std::vector<std::byte> payload;
+    if (!packPayload(planes, payload)) return {};
+    return wrapEntry(key, payload);
+}
+
 
 std::atomic<unsigned> runningWriters{0};
 
@@ -1580,7 +1736,11 @@ public:
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
             if (status != LoadStatus::Loaded) return status;
-            plan = sharedPlans().Get(payload, shaderHash);
+            thread_local std::vector<std::byte>* rawSlot = nullptr;
+            auto& raw = ThreadOwned(rawSlot);
+            if (!unpackPayload(payload, raw)) return LoadStatus::Rejected;
+            plan = sharedPlans().Get(raw, shaderHash);
+            if (raw.capacity() > (4u << 20u)) std::vector<std::byte>().swap(raw);
             return plan != nullptr ? LoadStatus::Loaded : LoadStatus::Rejected;
         }, planHits, planMisses, planLoadFailures);
         return plan;
@@ -1599,9 +1759,10 @@ public:
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
             if (status != LoadStatus::Loaded) return status;
-            if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
-            words.resize(payload.size() / sizeof(std::uint32_t));
-            std::memcpy(words.data(), payload.data(), payload.size());
+            std::vector<std::byte> planes;
+            if (!unpackPayload(payload, planes) || planes.size() < 5u * sizeof(std::uint32_t) || planes.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
+            words.resize(planes.size() / sizeof(std::uint32_t));
+            unshuffleWords(planes, words);
             return LoadStatus::Loaded;
         }, specializedHits, specializedMisses, specializedLoadFailures);
     }
@@ -1613,7 +1774,7 @@ public:
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
         const auto path = directory / EntryName(key);
         const auto file = EncodeEntry(key, variant);
-        if (!WriteFileAtomically(path, file)) return nullptr;
+        if (file.empty() || !WriteFileAtomically(path, file)) return nullptr;
         writes.fetch_add(1, std::memory_order_relaxed);
         bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
         auto mapped = MapFile(path);
@@ -1621,7 +1782,6 @@ public:
         auto persisted = std::make_shared<CompiledVariant>();
         const auto bytes = mapped->Bytes();
         if (DecodeEntry(bytes, key, *persisted, std::move(mapped)) != LoadStatus::Loaded) return nullptr;
-        ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
         persisted->substitutes = variant.substitutes;
@@ -1852,7 +2012,7 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapWords(job.key, job.words) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
             (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
@@ -1948,6 +2108,12 @@ private:
         const auto delta = [](std::uint64_t after, std::uint64_t before) { return static_cast<unsigned long long>(after - before); };
         const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures;
         const auto prebuiltChanged = totals.prebuiltHits != reported.prebuiltHits || totals.prebuiltMisses != reported.prebuiltMisses || totals.prebuiltRejected != reported.prebuiltRejected;
+        const auto loads = deferredLoads.load(std::memory_order_relaxed);
+        if (loads != reportedDeferredLoads) {
+            std::fprintf(stderr, "[shader-disk-cache] SPIR-V read on demand: %llu loads (%llu more), %.1f MiB unpacked in all, %.1f MiB held now\n", static_cast<unsigned long long>(loads), static_cast<unsigned long long>(loads - reportedDeferredLoads),
+                         static_cast<double>(deferredLoadedBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), static_cast<double>(deferredLiveBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+            reportedDeferredLoads = loads;
+        }
         if (!baseChanged && !prebuiltChanged) return;
         if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses)\n",
                      delta(totals.hits, reported.hits), delta(totals.misses, reported.misses), delta(totals.writes, reported.writes), static_cast<double>(totals.bytesWritten - reported.bytesWritten) / (1024.0 * 1024.0),
@@ -1983,6 +2149,7 @@ private:
     std::mutex reportMutex;
     Counters reported;
     std::uint64_t reportedLoadNs = 0;
+    std::uint64_t reportedDeferredLoads = 0;
 };
 
 struct StoreLifecycle {
@@ -2092,25 +2259,79 @@ bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std
 }
 
 std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant) {
+    std::vector<std::byte> described;
+    {
+        Writer writer(described);
+        auto artifact = variant.artifact;
+        artifact.spirv = SharedSpirv();
+        encodeArtifact(writer, artifact);
+        encodeInfo(writer, variant.info);
+        encodeAllocation(writer, variant.bindings);
+    }
+    const auto reading = variant.artifact.spirv.Read();
+    const auto hash = variant.artifact.spirv.ContentHash();
+    std::vector<std::byte> trailer;
+    if (!packWords(reading.words, trailer)) return {};
     std::vector<std::byte> payload;
-    payload.reserve(variant.artifact.spirv.size() * sizeof(std::uint32_t) + 4096);
     Writer writer(payload);
-    encodeArtifact(writer, variant.artifact);
-    encodeInfo(writer, variant.info);
-    encodeAllocation(writer, variant.bindings);
-    return wrapEntry(key, payload);
+    writer.Value(PackedZstd);
+    writer.Value<std::uint64_t>(described.size());
+    std::vector<std::byte> packed;
+    if (!packBytes(described, packed)) return {};
+    writer.Value<std::uint64_t>(packed.size());
+    payload.insert(payload.end(), packed.begin(), packed.end());
+    writer.Value<std::uint64_t>(reading.words.size());
+    writer.Value<std::uint64_t>(trailer.size());
+    writer.Value(HashBytes(trailer));
+    writer.Value(hash.low);
+    writer.Value(hash.high);
+    for (std::size_t index = 0; index < SharedSpirv::HeaderWords; ++index) writer.Value<std::uint32_t>(index < reading.words.size() ? reading.words[index] : 0u);
+    return wrapEntry(key, payload, trailer);
 }
 
 LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner) {
     std::span<const std::byte> payload;
-    const auto status = unwrapEntry(file, key, payload);
+    std::span<const std::byte> trailer;
+    const auto status = unwrapEntry(file, key, payload, &trailer);
     if (status != LoadStatus::Loaded) return status;
-    Reader reader(payload, std::move(owner));
+    Reader outer(payload);
+    const auto method = outer.Get<std::uint32_t>();
+    const auto describedBytes = outer.Get<std::uint64_t>();
+    const auto packedBytes = outer.Get<std::uint64_t>();
+    if (!outer.Ok() || method != PackedZstd || describedBytes > LargestUnpackedBytes) return LoadStatus::Rejected;
+    const auto packed = outer.Bytes(packedBytes);
+    const auto words = outer.Get<std::uint64_t>();
+    const auto trailerBytes = outer.Get<std::uint64_t>();
+    const auto trailerHash = outer.Get<std::uint64_t>();
+    SpirvContentHash hash;
+    outer.Value(hash.low);
+    outer.Value(hash.high);
+    std::array<std::uint32_t, SharedSpirv::HeaderWords> header{};
+    for (auto& word : header) outer.Value(word);
+    if (!outer.Done() || trailerBytes != trailer.size() || words > LargestUnpackedBytes / sizeof(std::uint32_t) || HashBytes(trailer) != trailerHash) return LoadStatus::Rejected;
+    thread_local std::vector<std::byte>* describedSlot = nullptr;
+    auto& described = ThreadOwned(describedSlot);
+    described.resize(static_cast<std::size_t>(describedBytes));
+    if (!unpackBytes(packed, described)) return LoadStatus::Rejected;
+    Reader reader(described);
     CompiledVariant decoded;
     decodeArtifact(reader, decoded.artifact);
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
-    if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    const bool complete = reader.Done() && decoded.artifact.runtimeAbiVersion == RuntimeAbi::Version && decoded.artifact.spirv.empty();
+    if (described.capacity() > (4u << 20u)) std::vector<std::byte>().swap(described);
+    if (!complete) return LoadStatus::Rejected;
+    const auto count = static_cast<std::size_t>(words);
+    if (count != 0 && owner != nullptr) {
+        releasePages(trailer);
+        decoded.artifact.spirv = SharedSpirv(std::make_shared<MappedSpirvSource>(std::move(owner), trailer, count), count, header, hash);
+    } else if (count != 0) {
+        std::vector<std::uint32_t> unpacked(count);
+        if (!unpackWords(trailer, unpacked) || HashSpirvContent(unpacked) != hash) return LoadStatus::Rejected;
+        decoded.artifact.spirv = SharedSpirv(std::move(unpacked));
+    } else if (!trailer.empty()) {
+        return LoadStatus::Rejected;
+    }
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
@@ -2131,8 +2352,10 @@ bool DecodePlan(std::span<const std::byte> bytes, IrResourcePlan& plan) {
 }
 
 std::vector<std::byte> EncodePlanEntry(std::span<const std::byte> key, const IrResourcePlan& plan) {
+    std::vector<std::byte> raw;
+    if (!EncodePlan(plan, raw)) return {};
     std::vector<std::byte> payload;
-    if (!EncodePlan(plan, payload)) return {};
+    if (!packPayload(raw, payload)) return {};
     return wrapEntry(key, payload);
 }
 
@@ -2140,7 +2363,9 @@ LoadStatus DecodePlanEntry(std::span<const std::byte> file, std::span<const std:
     std::span<const std::byte> payload;
     const auto status = unwrapEntry(file, key, payload);
     if (status != LoadStatus::Loaded) return status;
-    return DecodePlan(payload, plan) ? LoadStatus::Loaded : LoadStatus::Rejected;
+    std::vector<std::byte> raw;
+    if (!unpackPayload(payload, raw)) return LoadStatus::Rejected;
+    return DecodePlan(raw, plan) ? LoadStatus::Loaded : LoadStatus::Rejected;
 }
 
 bool Enabled() {

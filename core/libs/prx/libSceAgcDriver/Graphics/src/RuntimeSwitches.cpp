@@ -46,6 +46,15 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
     "APS5_NO_SNAPSHOT_DIGEST",
     "APS5_WINDOW_SELECTS",
+    "APS5_NO_PARALLEL_TABLE_COMPARE",
+    "APS5_NO_TABLE_COMPARE_SKIP",
+    "APS5_NO_RERESOLVE_COMPARE_AHEAD",
+    "APS5_NO_PENDING_RANGE_PROOF",
+    "APS5_VERIFY_WRITE_STAMPS",
+    "APS5_NO_TABLE_VIEW_PROOF",
+    "APS5_VERIFY_TABLE_VIEWS",
+    "APS5_NO_DCC_VIEW_PROOF",
+    "APS5_NO_PENDING_DEMOTE",
 };
 
 struct SwitchValues {
@@ -80,6 +89,15 @@ struct SwitchValues {
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_NO_SNAPSHOT_DIGEST") != nullptr,
             std::getenv("APS5_WINDOW_SELECTS") != nullptr,
+            std::getenv("APS5_NO_PARALLEL_TABLE_COMPARE") != nullptr,
+            std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
+            std::getenv("APS5_NO_RERESOLVE_COMPARE_AHEAD") != nullptr,
+            std::getenv("APS5_NO_PENDING_RANGE_PROOF") != nullptr,
+            std::getenv("APS5_VERIFY_WRITE_STAMPS") != nullptr,
+            std::getenv("APS5_NO_TABLE_VIEW_PROOF") != nullptr,
+            std::getenv("APS5_VERIFY_TABLE_VIEWS") != nullptr,
+            std::getenv("APS5_NO_DCC_VIEW_PROOF") != nullptr,
+            std::getenv("APS5_NO_PENDING_DEMOTE") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

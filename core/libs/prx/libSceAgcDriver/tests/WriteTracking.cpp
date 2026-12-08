@@ -711,6 +711,73 @@ void CheckNewestStamp() {
     Require(NewestStamp(base + 3 * Block - 8, Block + 8) > partial, "a CPU store into the watched part of a partly watched range did not advance its stamp");
 }
 
+#ifdef _WIN32
+void CheckMapperWindow() {
+    std::uintptr_t window = 0;
+    std::size_t windowBytes = 0;
+    int windowError = -1;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &windowError);
+    constexpr std::size_t bytes = 4 * Block;
+    if (windowError != 0 || windowBytes < 2 * bytes) {
+        std::cout << "no mapper window: tracking over it not tested\n";
+        return;
+    }
+    auto* memory = reinterpret_cast<std::uint8_t*>(window);
+    GuestArena::GuestArenaCommit_nid_postfix(memory, bytes, PAGE_READWRITE, bytes);
+    struct Release {
+        void* memory;
+        ~Release() { GuestArena::GuestArenaReset_nid_postfix(memory, bytes); }
+    } release{memory};
+    const auto base = static_cast<std::uint64_t>(window);
+    Require(Watched(base, bytes), "committed mapper-window memory is not watched");
+    Require(!Watched(base - Block, 2 * Block) && !UnchangedSince(base - Block, 2 * Block, TrackerGeneration()), "a range starting below the mapper window reads as watched");
+    Require(!Watched(base + windowBytes - Block, 2 * Block) && !UnchangedSince(base + windowBytes - Block, 2 * Block, TrackerGeneration()), "a range ending above the mapper window reads as watched");
+    std::memset(memory, 0x11, bytes);
+    BumpCollectEpoch();
+    const auto collected = CollectWrites(base, bytes);
+    Require(collected != 0 && UnchangedSince(base, bytes, collected), "a collected mapper-window range reports a change");
+
+    const std::vector<std::byte> same(64, std::byte{0x11});
+    const std::vector<std::byte> other(64, std::byte{0x12});
+    Require(CompareMapped(base + Block, same) == Compare::Equal, "mapper-window bytes do not compare equal to themselves");
+    Require(CompareMapped(base + Block, other) == Compare::Differs, "different bytes compare equal over the mapper window");
+
+    void* user = AllocateWatched(Block);
+    const auto userBase = reinterpret_cast<std::uint64_t>(user);
+    std::memset(user, 0x11, Block);
+    const auto userCollected = CollectWrites(userBase, Block);
+    Require(userCollected != 0 && UnchangedSince(userBase, Block, userCollected), "the user-window block was not collected");
+
+    const auto cpuBefore = NewestStamp(base + Block, Block);
+    const auto neighbourBefore = NewestStamp(base, Block);
+    memory[Block + 8] = 0x22;
+    CollectWritesUncached(base, bytes);
+    Require(!UnchangedSince(base + Block, Block, collected), "a CPU store into the mapper window was missed");
+    Require(UnchangedSince(base, Block, collected) && UnchangedSince(base + 2 * Block, 2 * Block, collected), "a CPU store into the mapper window changed other blocks");
+    Require(NewestStamp(base + Block, Block) > cpuBefore && NewestStamp(base, Block) == neighbourBefore, "a CPU store into the mapper window did not stamp exactly its block");
+    Require(UnchangedSince(userBase, Block, userCollected), "a CPU store into the mapper window changed a user-window block");
+    Require(CompareMapped(base + Block + 8, std::vector<std::byte>(1, std::byte{0x22})) == Compare::Equal, "the mapper-window store is not read back");
+
+    const auto driverStored = MarkWritten(base + 2 * Block + 16, 4);
+    Require(driverStored > collected && !UnchangedSince(base + 2 * Block, Block, collected), "a driver store into the mapper window is not stamped");
+    Require(StoredOver(base + 2 * Block + 16, 4, collected) && !StoredOver(base + 3 * Block, Block, collected), "a driver store into the mapper window is not seen over exactly its bytes");
+    Require(UnchangedSince(base + 3 * Block, Block, collected) && UnchangedSince(userBase, Block, userCollected), "a driver store into the mapper window stamped another block");
+
+    const auto userBefore = NewestStamp(userBase, Block);
+    const auto mapperBefore = NewestStamp(base, Block);
+    MarkWritten(userBase + 8, 4);
+    Require(NewestStamp(userBase, Block) > userBefore && NewestStamp(base, Block) == mapperBefore, "a driver store into the user window stamped the mapper window");
+    Require(UnchangedSince(base, Block, collected), "a driver store into the user window changed a mapper-window block");
+
+    Unwatch(base + 3 * Block, Block);
+    Require(!Watched(base + 3 * Block, Block) && Watched(base, 3 * Block), "unwatching a mapper-window block disabled other blocks");
+    Require(MarkWritten(base + 3 * Block, 16) == 0, "an unwatched mapper-window store produces a trusted stamp");
+    Require(!UnchangedSince(base + 3 * Block, Block, collected), "an unwatched mapper-window block keeps trusting its stamps");
+    const auto afterUnwatch = CollectWrites(base, 3 * Block);
+    Require(afterUnwatch != 0 && UnchangedSince(base, Block, afterUnwatch), "unwatching one mapper-window block broke the collect of its neighbours");
+}
+#endif
+
 void CheckPartlyWatchedStore() {
     void* memory = AllocateWatched(3 * Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -3044,6 +3111,7 @@ int main(int argc, char** argv) {
         CheckCoarseRuns();
 #ifdef _WIN32
         CheckSparseLeafBoundaries();
+        CheckMapperWindow();
         CheckDeferredSharedImports();
         CheckPrivateMappingReuse();
         CheckRewatch();

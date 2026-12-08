@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Precompile/include/GraphicsRecording.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
 #include <chrono>
@@ -275,6 +276,13 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         throw named(error, request.context.memory);
     }
     timing.Mark("materialize");
+    if (Precompile::GraphicsRecordingEnabled()) {
+        auto recorded = invocation.Request();
+        recorded.context.userData = request.context.userData;
+        recorded.context.memory = request.context.memory;
+        recorded.graphics = request.graphics;
+        Precompile::RecordGraphicsModule(*program.snapshot, recorded, *stageCapture.compiled);
+    }
     const auto walked = capture->userDataUse.asValue | capture->userDataUse.asBase;
     auto mask = capture->plan != nullptr && capture->plan->srtPlanComplete ? walked | stageCapture.compiled->userDataRegisterReads : ~std::uint64_t{0};
     if (vertexInfos[i]) {
