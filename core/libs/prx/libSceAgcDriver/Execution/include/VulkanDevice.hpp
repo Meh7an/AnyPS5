@@ -69,6 +69,20 @@ struct SpirvShape {
     std::size_t calls = 0;
 };
 
+enum class ComputeGroupClass : std::uint8_t { Wide, NarrowPlain, NarrowShared, NarrowLanes, Count };
+
+struct ComputeGroupShape {
+    std::array<std::uint32_t, 3> localSize{};
+    std::size_t laneIdReads = 0;
+    std::size_t groupOperations = 0;
+    std::size_t barriers = 0;
+    std::size_t workgroupVariables = 0;
+    ComputeGroupClass kind = ComputeGroupClass::Wide;
+};
+
+ComputeGroupShape DescribeComputeGroup(std::span<const std::uint32_t> words);
+const char* ComputeGroupClassName(ComputeGroupClass kind);
+
 enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
 
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);

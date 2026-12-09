@@ -163,6 +163,44 @@ SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words) {
     return shape;
 }
 
+ComputeGroupShape DescribeComputeGroup(std::span<const std::uint32_t> words) {
+    ComputeGroupShape shape;
+    std::unordered_set<std::uint32_t> laneIds;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        const auto count = static_cast<std::size_t>(words[cursor] >> 16u);
+        const auto opcode = words[cursor] & 0xffffu;
+        if (cursor + count > words.size()) break;
+        if (opcode == spv::OpExecutionMode) {
+            if (count >= 6u && words[cursor + 2u] == spv::ExecutionModeLocalSize) shape.localSize = {words[cursor + 3u], words[cursor + 4u], words[cursor + 5u]};
+        } else if (opcode == spv::OpDecorate) {
+            if (count >= 4u && words[cursor + 2u] == spv::DecorationBuiltIn && words[cursor + 3u] == spv::BuiltInSubgroupLocalInvocationId) laneIds.insert(words[cursor + 1u]);
+        } else if (opcode == spv::OpVariable) {
+            if (count >= 4u && words[cursor + 3u] == spv::StorageClassWorkgroup) ++shape.workgroupVariables;
+        } else if (opcode == spv::OpLoad) {
+            if (count >= 4u && laneIds.contains(words[cursor + 3u])) ++shape.laneIdReads;
+        } else if (opcode == spv::OpControlBarrier) {
+            ++shape.barriers;
+        } else if (opcode >= spv::OpGroupNonUniformElect && opcode <= spv::OpGroupNonUniformQuadSwap) {
+            ++shape.groupOperations;
+        }
+    }
+    const bool wide = shape.localSize[0] % 32u == 0u;
+    const bool lanes = shape.laneIdReads != 0u || shape.groupOperations != 0u;
+    const bool shared = shape.workgroupVariables != 0u || shape.barriers != 0u;
+    shape.kind = wide ? ComputeGroupClass::Wide : lanes ? ComputeGroupClass::NarrowLanes : shared ? ComputeGroupClass::NarrowShared : ComputeGroupClass::NarrowPlain;
+    return shape;
+}
+
+const char* ComputeGroupClassName(ComputeGroupClass kind) {
+    switch (kind) {
+    case ComputeGroupClass::Wide: return "width a multiple of 32";
+    case ComputeGroupClass::NarrowPlain: return "narrow, no lane use, no shared memory";
+    case ComputeGroupClass::NarrowShared: return "narrow, shared memory or barriers, no lane use";
+    case ComputeGroupClass::NarrowLanes: return "narrow, reads its lane or uses subgroup operations";
+    default: return "";
+    }
+}
+
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape) {
     const char* built = origin == ComputeBuildOrigin::Ahead ? "ahead" : origin == ComputeBuildOrigin::JournalReplay ? "journal replay" : "at use";
     char text[256];
@@ -6080,11 +6118,75 @@ ProgramDispatchUse& ProgramDispatchUses() {
     return uses;
 }
 
+struct ComputeGroupCensusProgram {
+    ComputeGroupShape shape;
+    std::size_t words = 0;
+    bool fullSubgroups = false;
+    std::uint32_t hostSubgroupSize = 0;
+    std::uint64_t dispatches = 0;
+    bool printed = false;
+};
+
+struct ComputeGroupCensus {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, ComputeGroupCensusProgram> programs;
+};
+
+ComputeGroupCensus& ComputeGroupCensuses() {
+    static ComputeGroupCensus census;
+    return census;
+}
+
+void NoteComputeGroup(std::uint64_t programAddress, const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> words) {
+    const auto shape = DescribeComputeGroup(words);
+    auto& census = ComputeGroupCensuses();
+    std::lock_guard lock(census.mutex);
+    auto& program = census.programs[programAddress];
+    program.shape = shape;
+    program.words = words.size();
+    program.fullSubgroups = shader.fullSubgroups;
+    program.hostSubgroupSize = shader.hostSubgroupSize;
+}
+
+std::string TakeComputeGroupCensus() {
+    auto& census = ComputeGroupCensuses();
+    std::lock_guard lock(census.mutex);
+    std::array<std::size_t, static_cast<std::size_t>(ComputeGroupClass::Count)> programs{};
+    std::array<std::uint64_t, static_cast<std::size_t>(ComputeGroupClass::Count)> dispatches{};
+    std::size_t full = 0;
+    std::string examples;
+    for (auto& [address, program] : census.programs) {
+        const auto kind = static_cast<std::size_t>(program.shape.kind);
+        ++programs[kind];
+        dispatches[kind] += program.dispatches;
+        if (program.fullSubgroups) ++full;
+        if (program.shape.kind == ComputeGroupClass::NarrowLanes && !program.printed) {
+            program.printed = true;
+            char text[200];
+            std::snprintf(text, sizeof(text), " 0x%llx (%ux%ux%u, %zu lane reads, %zu subgroup operations, %zu barriers, %zu SPIR-V words, host subgroup %u);", static_cast<unsigned long long>(address), program.shape.localSize[0], program.shape.localSize[1], program.shape.localSize[2], program.shape.laneIdReads, program.shape.groupOperations, program.shape.barriers, program.words, program.hostSubgroupSize);
+            examples += text;
+        }
+    }
+    std::string text;
+    for (std::size_t kind = 0; kind < programs.size(); ++kind) {
+        char part[160];
+        std::snprintf(part, sizeof(part), "%s%s %zu programs, %llu dispatches", kind == 0 ? "" : "; ", ComputeGroupClassName(static_cast<ComputeGroupClass>(kind)), programs[kind], static_cast<unsigned long long>(dispatches[kind]));
+        text += part;
+    }
+    text += "; " + std::to_string(full) + " ask for full subgroups; new exposed programs:" + (examples.empty() ? std::string(" none") : examples);
+    return text;
+}
+
 void NoteProgramDispatch(std::uint64_t programAddress) {
     auto& uses = ProgramDispatchUses();
-    std::lock_guard lock(uses.mutex);
-    ++uses.dispatches[programAddress];
-    uses.window.insert(programAddress);
+    {
+        std::lock_guard lock(uses.mutex);
+        ++uses.dispatches[programAddress];
+        uses.window.insert(programAddress);
+    }
+    auto& census = ComputeGroupCensuses();
+    std::lock_guard lock(census.mutex);
+    if (const auto found = census.programs.find(programAddress); found != census.programs.end()) ++found->second.dispatches;
 }
 
 std::string TakeProgramDispatchUse() {
@@ -6246,6 +6348,7 @@ struct DispatchTimer {
         }
         AgcDriver::ProfilePrint_nid_no_patch("[dispatch] %llu dispatches, phase totals:%s\n", static_cast<unsigned long long>(d.profiledDispatches), report.c_str());
         AgcDriver::ProfilePrint_nid_no_patch("[dispatch] programs: %s\n", TakeProgramDispatchUse().c_str());
+        AgcDriver::ProfilePrint_nid_no_patch("[compute-groups] %s\n", TakeComputeGroupCensus().c_str());
     }
     // The call's end: the proc lookups it made, the slow-call report, the [indirect] hold
     // accounting (`indirectHold`: the call was an indirect dispatch, CPU-resolved or not) and line.
@@ -7161,6 +7264,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, replaced);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
+    if (profile) NoteComputeGroup(programAddress, shader, words);
     if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
         ComputePipelineCapture capture;
         capture.spirv = shader.spirv.Copy();

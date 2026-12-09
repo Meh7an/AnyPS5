@@ -37,6 +37,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -126,6 +127,8 @@ struct WriteSubscription {
     };
     std::vector<Bump> bumps;
     std::uint64_t overflowedAt = 0;
+    std::size_t bumpLimit = 0;
+    mutable AgcDriver::Mutex spansMutex;
 };
 
 namespace {
@@ -184,7 +187,7 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
             for (auto* subscription : subscribers) {
                 const auto generation = subscription->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
                 if (!subscription->bumps.empty() && subscription->bumps.back().block == block && subscription->bumps.back().lookup == lookup) subscription->bumps.back().generation = generation;
-                else if (subscription->bumps.size() < MaxRecordedBumps) subscription->bumps.push_back({generation, block, !lookup, lookup});
+                else if (subscription->bumps.size() < subscription->bumpLimit) subscription->bumps.push_back({generation, block, !lookup, lookup});
                 else if (subscription->overflowedAt == 0) {
                     subscription->overflowedAt = generation;
                     ++overflowed;
@@ -278,6 +281,20 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
         return;
     }
     subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
+}
+
+std::uint64_t ClearSubscriptionBumps(WriteSubscription& subscription) {
+    auto& index = Index();
+    std::lock_guard lock(index.mutex);
+    subscription.overflowedAt = 0;
+    subscription.bumps.clear();
+    return subscription.generation.load(std::memory_order_acquire);
+}
+
+std::size_t SubscriptionBlockCount(const WriteSubscription& subscription) {
+    auto& index = Index();
+    std::lock_guard lock(index.mutex);
+    return subscription.blocks.size();
 }
 
 void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
@@ -868,6 +885,7 @@ void ForgetPages(std::uintptr_t address, std::size_t bytes) {
 }
 
 void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
+    bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     Pages().accessSerial.fetch_add(1, std::memory_order_acq_rel);
     Pages().forgetInaccessible(address, bytes);
 }
@@ -2305,7 +2323,11 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
     StampRuns runs{tracker, StampKind::Cpu};
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
-    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
+    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) {
+        const auto block = tracker.blockOf(page);
+        tracker.refused[block] = generation;
+        bumpSubscriptions(tracker.blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
+    });
 }
 #endif
 
@@ -3269,23 +3291,32 @@ bool Watched(std::uint64_t address, std::size_t bytes) {
     return tracker.watched && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address && tracker.covers(address, bytes);
 }
 
-std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
-    Pages().initialize();
-    auto* subscription = new WriteSubscription;
+namespace {
+
+struct SubscribedRanges {
+    std::vector<std::uint64_t> blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> watched;
+};
+
+SubscribedRanges describeSubscribed(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    SubscribedRanges described;
     constexpr std::uint64_t page = 4096;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin) continue;
-        for (auto block = begin / IndexBlockBytes; block <= (end - 1) / IndexBlockBytes; ++block) subscription->blocks.push_back(block);
+        for (auto block = begin / IndexBlockBytes; block <= (end - 1) / IndexBlockBytes; ++block) described.blocks.push_back(block);
         const auto first = begin & ~(page - 1);
         const auto stop = (end + page - 1) & ~(page - 1);
-        if (Watched(first, static_cast<std::size_t>(stop - first))) watched.emplace_back(first, stop);
+        if (Watched(first, static_cast<std::size_t>(stop - first))) described.watched.emplace_back(first, stop);
     }
-    std::sort(subscription->blocks.begin(), subscription->blocks.end());
-    subscription->blocks.erase(std::unique(subscription->blocks.begin(), subscription->blocks.end()), subscription->blocks.end());
-    std::sort(watched.begin(), watched.end());
-    for (const auto& range : watched) {
-        auto& spans = subscription->spans;
+    std::sort(described.blocks.begin(), described.blocks.end());
+    described.blocks.erase(std::unique(described.blocks.begin(), described.blocks.end()), described.blocks.end());
+    std::sort(described.watched.begin(), described.watched.end());
+    return described;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> mergedSpans(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& sorted) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    for (const auto& range : sorted) {
         if (!spans.empty() && range.first <= spans.back().second + SpanGapBytes) {
             const auto end = std::max(spans.back().second, range.second);
             if (range.first <= spans.back().second || Watched(spans.back().first, static_cast<std::size_t>(end - spans.back().first))) {
@@ -3295,6 +3326,22 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
         }
         spans.push_back(range);
     }
+    return spans;
+}
+
+}
+
+std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    return SubscribeWrites(ranges, MaxRecordedBumps);
+}
+
+std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::size_t bumpLimit) {
+    Pages().initialize();
+    auto described = describeSubscribed(ranges);
+    auto* subscription = new WriteSubscription;
+    subscription->bumpLimit = bumpLimit;
+    subscription->blocks = std::move(described.blocks);
+    subscription->spans = mergedSpans(described.watched);
     auto& index = Index();
     {
         std::lock_guard lock(index.mutex);
@@ -3306,10 +3353,60 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
     return std::shared_ptr<WriteSubscription>(subscription, &releaseSubscription);
 }
 
+void ExtendSubscription(WriteSubscription& subscription, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    auto described = describeSubscribed(ranges);
+    if (described.blocks.empty()) return;
+    if (!described.watched.empty()) {
+        std::lock_guard spansLock(subscription.spansMutex);
+        auto combined = subscription.spans;
+        combined.insert(combined.end(), described.watched.begin(), described.watched.end());
+        std::sort(combined.begin(), combined.end());
+        subscription.spans = mergedSpans(combined);
+    }
+    auto& index = Index();
+    std::size_t added = 0;
+    {
+        std::lock_guard lock(index.mutex);
+        std::vector<std::uint64_t> fresh;
+        std::set_difference(described.blocks.begin(), described.blocks.end(), subscription.blocks.begin(), subscription.blocks.end(), std::back_inserter(fresh));
+        for (const auto block : fresh) index.byBlock[block].push_back(&subscription);
+        const auto middle = static_cast<std::ptrdiff_t>(subscription.blocks.size());
+        subscription.blocks.insert(subscription.blocks.end(), fresh.begin(), fresh.end());
+        std::inplace_merge(subscription.blocks.begin(), subscription.blocks.begin() + middle, subscription.blocks.end());
+        added = fresh.size();
+    }
+    index.blocks.fetch_add(added, std::memory_order_relaxed);
+}
+
+std::size_t SweepSubscriptionSpans(WriteSubscription& subscription, std::vector<std::pair<std::uint64_t, std::uint64_t>>& failed) {
+    failed.clear();
+    auto& index = Index();
+    index.sweeps.fetch_add(1, std::memory_order_relaxed);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    {
+        std::lock_guard spansLock(subscription.spansMutex);
+        spans = subscription.spans;
+    }
+    for (const auto& [begin, end] : spans) {
+        if (CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) failed.emplace_back(begin, end);
+    }
+    if (failed.empty()) return 0;
+    index.sweepFailures.fetch_add(failed.size(), std::memory_order_relaxed);
+    std::lock_guard spansLock(subscription.spansMutex);
+    auto& kept = subscription.spans;
+    kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const std::pair<std::uint64_t, std::uint64_t>& span) { return std::binary_search(failed.begin(), failed.end(), span); }), kept.end());
+    return failed.size();
+}
+
 bool SweepSubscription(const WriteSubscription& subscription) {
     auto& index = Index();
     index.sweeps.fetch_add(1, std::memory_order_relaxed);
-    for (const auto& [begin, end] : subscription.spans) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    {
+        std::lock_guard spansLock(subscription.spansMutex);
+        spans = subscription.spans;
+    }
+    for (const auto& [begin, end] : spans) {
         if (CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) {
             index.sweepFailures.fetch_add(1, std::memory_order_relaxed);
             return false;

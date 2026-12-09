@@ -2135,6 +2135,14 @@ static std::atomic<bool>& storageTexturesCreated() {
     return created;
 }
 
+namespace {
+std::atomic<std::uint64_t> storageTextureConstructions{0};
+}
+
+std::uint64_t StorageTexture::CreatedCount() {
+    return storageTextureConstructions.load(std::memory_order_acquire);
+}
+
 std::shared_ptr<StorageTexture> StorageTexture::Create(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, VK_FORMAT_UNDEFINED);
 }
@@ -2193,6 +2201,7 @@ void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue valu
 }
 
 StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat rawStorageFormat, VkFormat typedViewFormat, VkFormat rawViewFormat) : context(context), detiler(detiler), descriptor(descriptor) {
+    storageTextureConstructions.fetch_add(1, std::memory_order_acq_rel);
     try {
         Require(!IsBlockCompressed(descriptor.format), "block-compressed textures cannot be storage images");
         Require(mipLevel < descriptor.mipCount, "storage texture mip level is outside the texture");

@@ -224,6 +224,7 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
 }
 
 void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
+    const bool persistent = std::getenv("APS5_NO_PERSIST_TABLES") == nullptr;
     const bool stateRefreshOff = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoTableStateRefresh);
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableStateRefresh, true);
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
@@ -249,8 +250,8 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto second = Sample(device, result, 9, block.Texels(9), "the same table in the next epoch");
     if (!parallel) Require(first.used == 0u && second.used == 0u, "image table large: a parallel compare was used with the switch off");
-    if (parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
-    Require(first.skipped == 0u && second.skipped == 0u, "image table large: a build that resolved the table skipped lookups");
+    if (parallel && loose && !(persistent && skip)) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
+    Require(first.skipped == 0u && (persistent || second.skipped == 0u), "image table large: a build that resolved the table skipped lookups");
 
     const bool skipping = parallel && loose && skip;
     const auto again = Sample(device, result, 11, block.Texels(11), "the same table in the same epoch");

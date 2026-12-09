@@ -28,6 +28,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -48,11 +49,13 @@ constexpr std::uint32_t Viewed = 32;
 constexpr std::uint32_t EntryLimit = 4;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 2 * 65536;
 constexpr std::size_t UnimportableBytes = BlockBytes - 256;
 constexpr std::uint64_t CpuWriteResolutions = 1;
+constexpr std::uint64_t TexturesPerPage = 4096 / TextureBytes;
 constexpr std::uint32_t RetakenEntry = 0;
 constexpr float RetakenClearDepth = 0.0625f;
 constexpr float LoadedDepth = 0.75f;
@@ -97,9 +100,17 @@ std::uint64_t AddressOf(const void* data) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> ImageWithFormat(const void* texels, std::uint32_t height, std::uint32_t format) {
     const auto address = AddressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+}
+
+std::array<std::uint32_t, 4> ImageWithHeight(const void* texels, std::uint32_t height) {
+    return ImageWithFormat(texels, height, Format32Float);
+}
+
+std::array<std::uint32_t, 4> Image(const void* texels) {
+    return ImageWithHeight(texels, Height);
 }
 
 std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
@@ -109,7 +120,7 @@ std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::size_t registered = BlockBytes) {
+    explicit GuestBlock(std::size_t registered = BlockBytes) : registered(registered) {
 #ifdef _WIN32
         block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
@@ -142,10 +153,41 @@ public:
 
     std::uint32_t* Table() const { return reinterpret_cast<std::uint32_t*>(block); }
     float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>(block + TexturesOffset + static_cast<std::size_t>(texture) * TextureBytes); }
+    std::size_t Registered() const { return registered; }
 
 private:
+    std::size_t registered = BlockBytes;
     std::uint8_t* block = nullptr;
 };
+
+#ifdef _WIN32
+class ZeroableBlock {
+public:
+    static constexpr std::size_t Granule = 65536;
+    static constexpr std::size_t Bytes = 2 * Granule;
+
+    ZeroableBlock() {
+        base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Granule));
+        Require(base != nullptr, "image table reuse: cannot allocate the zeroable block");
+        GuestArena::GuestArenaCommit_nid_postfix(base, Bytes, PAGE_READWRITE, Granule);
+        GuestAllocations::Mutation().Add(base, Bytes, true, true, true);
+    }
+
+    ~ZeroableBlock() {
+        GuestAllocations::Mutation().Remove(base);
+        GuestArena::GuestArenaReset_nid_postfix(base, Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(base, Bytes);
+    }
+
+    ZeroableBlock(const ZeroableBlock&) = delete;
+    ZeroableBlock& operator=(const ZeroableBlock&) = delete;
+    std::uint8_t* Base() const { return base; }
+    float* Texels() const { return reinterpret_cast<float*>(base); }
+
+private:
+    std::uint8_t* base = nullptr;
+};
+#endif
 
 void SetRecord(const GuestBlock& block, std::uint32_t record, std::uint32_t texture, const GuestBlock* texels = nullptr) {
     auto* words = block.Table() + record * (Stride / 4u);
@@ -188,9 +230,9 @@ void SetOutput(const void* output) {
     std::copy(view.begin(), view.end(), Srt.begin() + 8);
 }
 
-void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture, std::span<const std::uint32_t> code = StoreCode) {
+void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture, std::span<const std::uint32_t> code = StoreCode, std::uint32_t format = Format32Float) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto image = Image(block.Texels(texture));
+    const auto image = ImageWithFormat(block.Texels(texture), Height, format);
     std::copy(image.begin(), image.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{AddressOf(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
@@ -236,7 +278,13 @@ Step Since(const AgcDriver::Graphics::ImageTableReuseCounts& before) {
     return {now.reused - before.reused, now.resolved - before.resolved};
 }
 
+bool PersistentSuite() {
+    const char* text = std::getenv("APS5_PERSIST_TABLE_MIN_ENTRIES");
+    return text != nullptr && std::strtoull(text, nullptr, 10) <= Records && std::getenv("APS5_NO_PERSIST_TABLES") == nullptr;
+}
+
 void ExpectWrites(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t kept, std::uint64_t made, const std::string& what) {
+    if (PersistentSuite()) return;
     static const bool keptSets = std::getenv("APS5_KEPT_DESCRIPTOR_SETS") == nullptr || std::string(std::getenv("APS5_KEPT_DESCRIPTOR_SETS")) != "0";
     const auto now = AgcDriver::Graphics::ImageTableReuses();
     const auto keptNow = now.writesKept - before.writesKept;
@@ -253,6 +301,7 @@ void ExpectWrites(const AgcDriver::Graphics::ImageTableReuseCounts& before, std:
 }
 
 void Expect(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t reused, std::uint64_t resolved, const std::string& what) {
+    if (PersistentSuite()) return;
     const auto step = Since(before);
     Require(step.reused == reused && step.resolved == resolved, "image table reuse: " + what + ": " + std::to_string(step.reused) + " reused and " + std::to_string(step.resolved) + " resolved tables, expected " + std::to_string(reused) + " and " + std::to_string(resolved));
 }
@@ -865,7 +914,7 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
         return;
     }
     Expect(before, 2, 1, "three dispatches of one table in one epoch");
-    if (std::getenv("APS5_NO_TABLE_REPLAY") == nullptr) Require(AgcDriver::Graphics::ImageTableReuses().replayed - before.replayed == 2u, "image table reuse: three dispatches of one table in one epoch did not replay the bound table twice");
+    if (std::getenv("APS5_NO_TABLE_REPLAY") == nullptr && !PersistentSuite()) Require(AgcDriver::Graphics::ImageTableReuses().replayed - before.replayed == 2u, "image table reuse: three dispatches of one table in one epoch did not replay the bound table twice");
     ExpectWrites(before, 3, 0, "three dispatches of one table in one epoch");
 
     before = AgcDriver::Graphics::ImageTableReuses();
@@ -939,14 +988,506 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 
 }
 
+AgcDriver::Graphics::PersistTableCounts PersistSince(const AgcDriver::Graphics::PersistTableCounts& before) {
+    const auto now = AgcDriver::Graphics::PersistTableCounted();
+    AgcDriver::Graphics::PersistTableCounts result{now.builds - before.builds, now.firstBuilds - before.firstBuilds, now.addresses - before.addresses, now.firstEntries - before.firstEntries, now.unchanged - before.unchanged, now.newWords - before.newWords, now.otherTexture - before.otherTexture, now.sourceWritten - before.sourceWritten, now.perUseCopy - before.perUseCopy, now.shaderWritten - before.shaderWritten, now.droppedWords - before.droppedWords, now.tableBlocks - before.tableBlocks, now.blocksWritten - before.blocksWritten, now.blocksCpuWritten - before.blocksCpuWritten, now.blocksUnknown - before.blocksUnknown};
+    for (std::size_t bucket = 0; bucket < result.deltaBuilds.size(); ++bucket) {
+        result.deltaBuilds[bucket] = now.deltaBuilds[bucket] - before.deltaBuilds[bucket];
+        result.deltaEntries[bucket] = now.deltaEntries[bucket] - before.deltaEntries[bucket];
+    }
+    for (std::size_t outcome = 0; outcome < result.outcomes.size(); ++outcome) {
+        result.outcomes[outcome][0] = now.outcomes[outcome][0] - before.outcomes[outcome][0];
+        result.outcomes[outcome][1] = now.outcomes[outcome][1] - before.outcomes[outcome][1];
+    }
+    return result;
+}
+
+std::string PersistText(const AgcDriver::Graphics::PersistTableCounts& counts) {
+    return std::to_string(counts.builds) + " builds (" + std::to_string(counts.firstBuilds) + " first, " + std::to_string(counts.addresses) + " new addresses), entries: " + std::to_string(counts.firstEntries) + " first, " + std::to_string(counts.unchanged) + " unchanged, " + std::to_string(counts.newWords) + " new words, " + std::to_string(counts.otherTexture) + " other texture, " + std::to_string(counts.sourceWritten) + " source written, " + std::to_string(counts.perUseCopy) + " per-use copies, " + std::to_string(counts.shaderWritten) + " shader-written, " + std::to_string(counts.droppedWords) + " old words gone; table blocks " + std::to_string(counts.tableBlocks) + ": " + std::to_string(counts.blocksWritten) + " written, " + std::to_string(counts.blocksCpuWritten) + " by the CPU, " + std::to_string(counts.blocksUnknown) + " not watched";
+}
+
+bool RunPersistCounters(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain, bool fromStorage) {
+    using AgcDriver::Graphics::ShaderResources;
+    using AgcDriver::Graphics::PersistTableCounts;
+    constexpr std::uint32_t ChangedEntry = 5;
+    constexpr std::uint32_t WrittenEntry = 9;
+    constexpr std::uint32_t WrittenTexture = 70;
+    constexpr std::uint32_t NewTexture = 100;
+    const auto& context = device.graphicsContext();
+    const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "persistent table counters: guest memory is not write-watched");
+        std::puts("guest memory is not write-watched: the persistent table counters are not tested");
+        return false;
+    }
+    const std::string path = fromStorage ? "storage-image views: " : "snapshots: ";
+    AgcDriver::Graphics::SampledFromStorageForTest(fromStorage);
+    AgcDriver::Graphics::SetPersistTableMinimumEntriesForTest(Records);
+    auto* srt = plain.Table() + 1024u;
+    auto* keys = plain.Table() + 2048u;
+    for (std::uint32_t texture = 0; texture < Records; ++texture) Fill(plain, texture, 0.25f);
+    Fill(plain, WrittenTexture, 0.25f);
+    Fill(plain, NewTexture, 0.25f);
+    for (std::uint32_t record = 0; record < Records; ++record) SetRecord(block, record, record == WrittenEntry ? WrittenTexture : record, &plain);
+    for (std::uint32_t key = 0; key < Records; ++key) keys[key] = key;
+    const auto table = Buffer(block.Table(), Records * Stride);
+    const auto keyView = Buffer(keys, static_cast<std::uint32_t>(sizeof(Keys)));
+    const auto outputView = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(table.begin(), table.end(), srt);
+    std::copy(keyView.begin(), keyView.end(), srt + 4);
+    std::copy(outputView.begin(), outputView.end(), srt + 8);
+    std::vector<std::shared_ptr<ShaderResources>> held;
+    const auto build = [&](const ShaderRecompiler::RecompileResult& program, const std::optional<PersistTableCounts>& expected, const std::string& what) {
+        for (const auto& [base, size] : program.imageTableRanges) static_cast<void>(AgcDriver::GuestMemory::CollectWrites(base, static_cast<std::size_t>(size)));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto before = AgcDriver::Graphics::PersistTableCounted();
+        held.push_back(std::make_shared<ShaderResources>(context, shader));
+        const auto step = PersistSince(before);
+        Require(held.back()->SampledTextures().size() == Records, "persistent table counters: " + path + what + ": the build does not hold one texture per table entry");
+        if (!expected.has_value()) return;
+        const auto wanted = profiled ? *expected : PersistTableCounts{};
+        Require(PersistText(step) == PersistText(wanted), "persistent table counters: " + path + what + ": counted " + PersistText(step) + "; expected " + PersistText(wanted));
+    };
+    const std::uint64_t blocks = 2;
+    const auto first = Compile(device, block, srt, keys);
+    build(first, PersistTableCounts{1, 1, 1, Records, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "the first build at the table's address");
+    build(first, std::nullopt, "the first build after the CPU wrote the textures");
+    build(first, PersistTableCounts{1, 0, 0, 0, Records, 0, 0, 0, 0, 0, 0, blocks, 0, 0, 0}, "a build with nothing changed");
+    const bool viewed = held.back()->SampledTextures()[WrittenEntry]->ViewsStorageImage();
+    Require(viewed == fromStorage, "persistent table counters: " + path + "the written texture is " + (viewed ? "" : "not ") + "a view of a storage image");
+    SetRecord(block, ChangedEntry, NewTexture, &plain);
+    Fill(plain, WrittenTexture, 0.75f);
+    const auto second = Compile(device, block, srt, keys);
+    build(second, PersistTableCounts{1, 0, 0, 0, Records - 2, 1, viewed ? 0u : 1u, viewed ? 1u : 0u, 0, 0, 1, blocks, 1, 1, 0}, "the build after one T# and one texture changed");
+    build(second, PersistTableCounts{1, 0, 0, 0, Records, 0, 0, 0, 0, 0, 0, blocks, 0, 0, 0}, "the next build with nothing changed");
+    AgcDriver::Graphics::SetPersistTableMinimumEntriesForTest(0);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        held.clear();
+    }
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    AgcDriver::Graphics::SampledFromStorageForTest(true);
+    return true;
+}
+
+AgcDriver::Graphics::PersistentTableStats PersistentStep(const AgcDriver::Graphics::PersistentTableStats& before) {
+    auto now = AgcDriver::Graphics::PersistentTableCounted();
+    now.builds -= before.builds;
+    now.entries -= before.entries;
+    now.servedStamped -= before.servedStamped;
+    now.servedCompared -= before.servedCompared;
+    now.servedViews -= before.servedViews;
+    for (std::size_t why = 0; why < now.resolved.size(); ++why) now.resolved[why] -= before.resolved[why];
+    now.recordsMade -= before.recordsMade;
+    now.recordsRefused -= before.recordsRefused;
+    now.named -= before.named;
+    now.overflows -= before.overflows;
+    now.sweeps -= before.sweeps;
+    now.verified -= before.verified;
+    now.mismatched -= before.mismatched;
+    now.offKeyViews -= before.offKeyViews;
+    return now;
+}
+
+std::uint64_t PersistentServed(const AgcDriver::Graphics::PersistentTableStats& step) {
+    return step.servedStamped + step.servedCompared + step.servedViews;
+}
+
+std::uint64_t PersistentResolved(const AgcDriver::Graphics::PersistentTableStats& step) {
+    std::uint64_t resolved = 0;
+    for (const auto count : step.resolved) resolved += count;
+    return resolved;
+}
+
+std::string PersistentText(const AgcDriver::Graphics::PersistentTableStats& step) {
+    using AgcDriver::Graphics::PersistentTableMiss;
+    const auto resolved = [&](PersistentTableMiss why) { return std::to_string(step.resolved[static_cast<std::size_t>(why)]); };
+    return std::to_string(step.builds) + " persistent builds; served " + std::to_string(step.servedStamped) + " stamped, " + std::to_string(step.servedCompared) + " compared, " + std::to_string(step.servedViews) + " views; resolved " + resolved(PersistentTableMiss::New) + " new, " + resolved(PersistentTableMiss::Named) + " named by an event, " + resolved(PersistentTableMiss::Gone) + " texture ended, " + resolved(PersistentTableMiss::Cache) + " cache entry gone, " + resolved(PersistentTableMiss::Refused) + " proof refused, " + resolved(PersistentTableMiss::Landed) + " write landed, " + resolved(PersistentTableMiss::Verify) + " verify samples; records made " + std::to_string(step.recordsMade) + ", refused " + std::to_string(step.recordsRefused) + "; events naming records " + std::to_string(step.named) + ", overflows " + std::to_string(step.overflows) + "; verify " + std::to_string(step.verified) + " checked, " + std::to_string(step.mismatched) + " mismatched";
+}
+
+bool RunPersistentTables(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool fromStorage, bool verifyAll) {
+    namespace Graphics = AgcDriver::Graphics;
+    using Graphics::PersistentTableStats;
+    using Graphics::RuntimeSwitch;
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "persistent tables: guest memory is not write-watched");
+        std::puts("guest memory is not write-watched: persistent image tables are not tested");
+        return false;
+    }
+    const char* broken = std::getenv("APS5_PERSIST_TABLES_BREAK");
+    const bool naive = broken != nullptr && std::string(broken).find("all") != std::string::npos;
+    const std::string mode = std::string(fromStorage ? "storage-image views" : "snapshots") + (naive ? ", write events broken" : "") + (verifyAll ? ", every record verified" : "") + ": ";
+    Graphics::SampledFromStorageForTest(fromStorage);
+    Graphics::SetViewProofMinimumEntriesForTest(1);
+    Graphics::SetPersistentTableMinimumEntriesForTest(Records);
+    Graphics::SetPersistentVerifyRotationForTest(verifyAll ? 1u : 0u);
+    Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyPersistTables, verifyAll);
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        Fill(block, texture, 0.25f);
+        SetRecord(block, texture, texture);
+    }
+    Fill(block, Moved, 0.5f);
+    for (std::uint32_t key = 0; key < Records; ++key) Keys[key] = key;
+    const auto srt = Buffer(block.Table(), Records * Stride);
+    const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+    std::copy(srt.begin(), srt.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    SetOutput(Output.data());
+    const auto result = Compile(device, block);
+    const auto& context = device.graphicsContext();
+    const auto start = Graphics::PersistentTableCounted();
+    const bool strictViews = !Graphics::RuntimeSwitches::Set(RuntimeSwitch::RelaxPersistViews);
+    const bool probed = std::getenv("APS5_PROFILE_DRAW") != nullptr && !naive;
+    if (probed) Graphics::SetPersistTableMinimumEntriesForTest(Records);
+    const auto probeStart = Graphics::PersistTableCounted();
+    const auto outcomeTotal = [](const Graphics::PersistTableCounts& counts) {
+        std::uint64_t total = 0;
+        for (const auto& outcome : counts.outcomes) total += outcome[0] + outcome[1];
+        return total;
+    };
+    std::vector<std::string> stale;
+    const auto judge = [&](bool fresh, const PersistentTableStats& step, const std::string& what) {
+        if (fresh) return;
+        Require(naive, "persistent tables: " + mode + what + ": sampled old texels (" + PersistentText(step) + ")");
+        stale.push_back(what);
+    };
+    const auto sample = [&](const ShaderRecompiler::RecompileResult& program, std::uint32_t record, const std::vector<std::uint32_t>& expected, const std::string& what) {
+        const auto before = Graphics::PersistentTableCounted();
+        const bool fresh = Dispatch(device, program, record) == expected;
+        const auto step = PersistentStep(before);
+        Require(step.builds == 1u, "persistent tables: " + mode + what + ": the dispatch did not build its table on the persistent path (" + PersistentText(step) + ")");
+        judge(fresh, step, what);
+        return step;
+    };
+    const auto expectResolved = [&](const PersistentTableStats& step, const std::string& what) {
+        if (naive || verifyAll) return;
+        Require(PersistentResolved(step) >= 1u, "persistent tables: " + mode + what + ": every entry was served from its record (" + PersistentText(step) + ")");
+    };
+    std::uint64_t unprovable = 0;
+    const auto settle = [&](const std::string& what) {
+        PersistentTableStats step{};
+        for (std::uint64_t attempt = 0; attempt <= CpuWriteResolutions + 1u; ++attempt) {
+            step = sample(result, 3, Row(block.Texels(3)), what + " (settling)");
+            if (PersistentServed(step) == Records) break;
+        }
+        if (naive || verifyAll) return;
+        const auto lookedUp = step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::Refused)] + step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::New)];
+        Require(PersistentServed(step) + lookedUp == Records && PersistentResolved(step) == lookedUp && lookedUp <= unprovable, "persistent tables: " + mode + what + ": a quiet build did not serve every entry from its record (" + PersistentText(step) + ")");
+    };
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto step = sample(result, 5, Row(block.Texels(5)), "the first build");
+    if (probed && !verifyAll) {
+        const auto firstProbe = PersistSince(probeStart);
+        constexpr std::size_t NewOutcome = 3;
+        Require(firstProbe.deltaBuilds[0] == 1u && firstProbe.outcomes[NewOutcome][0] + firstProbe.outcomes[NewOutcome][1] == Records, "persistent tables: " + mode + "the probe did not count the first build as the first at its address with every entry as having no record (" + std::to_string(firstProbe.deltaBuilds[0]) + " first builds, " + std::to_string(firstProbe.outcomes[NewOutcome][0] + firstProbe.outcomes[NewOutcome][1]) + " entries without a record)");
+    }
+    if (!naive && !verifyAll) Require(step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::New)] == Records, "persistent tables: " + mode + "the first build did not resolve every entry as new (" + PersistentText(step) + ")");
+    settle("the builds after the first");
+
+
+    std::vector<std::uint32_t> elsewhere;
+    const auto beforeThread = Graphics::PersistentTableCounted();
+    std::thread other([&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        elsewhere = Dispatch(device, result, 9);
+    });
+    other.join();
+    step = PersistentStep(beforeThread);
+    Require(elsewhere == Row(block.Texels(9)), "persistent tables: " + mode + "a build on another thread sampled the wrong entry");
+    const auto refusedElsewhere = step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::Refused)];
+    if (!naive && !verifyAll) Require(step.builds == 1u && PersistentServed(step) + refusedElsewhere == Records && PersistentResolved(step) == refusedElsewhere && (!strictViews || step.servedViews == 0u) && (fromStorage || refusedElsewhere == 0u), "persistent tables: " + mode + "a build on another thread did not serve the write-stamped records this thread made, or proved a view this thread looked up in another table state (" + PersistentText(step) + ")");
+
+    Fill(block, 17, 0.75f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto beforeCpuWrite = Graphics::PersistTableCounted();
+    const bool viewChecked = fromStorage && !naive && !verifyAll && !strictViews;
+    if (viewChecked) Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, true);
+    const auto viewsBeforeWrite = Graphics::ImageTableReuses();
+    step = sample(result, 17, Row(block.Texels(17)), "texture memory written by the CPU");
+    if (viewChecked) {
+        const auto viewsAfterWrite = Graphics::ImageTableReuses();
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, false);
+        Require(viewsAfterWrite.viewsMismatched == viewsBeforeWrite.viewsMismatched, "persistent tables: " + mode + "a view served in a new collect epoch returned another texture than the lookup after the CPU wrote its memory (" + std::to_string(viewsAfterWrite.viewsMismatched - viewsBeforeWrite.viewsMismatched) + " mismatches in " + std::to_string(viewsAfterWrite.viewsVerified - viewsBeforeWrite.viewsVerified) + " checks)");
+    }
+    if (probed && !verifyAll) {
+        const auto cpuProbe = PersistSince(beforeCpuWrite);
+        Require(cpuProbe.deltaBuilds[2] == 1u && cpuProbe.deltaEntries[2] == 1u, "persistent tables: " + mode + "the probe did not count the build after a CPU write to one texture as a build with one changed entry (builds with 1-9 changed entries " + std::to_string(cpuProbe.deltaBuilds[2]) + ", changed entries " + std::to_string(cpuProbe.deltaEntries[2]) + ")");
+    }
+    expectResolved(step, "texture memory written by the CPU");
+    if (!naive && !verifyAll && strictViews) Require(step.servedViews == 0u, "persistent tables: " + mode + "the first build of a new collect epoch proved a storage-image view no lookup of that epoch made (" + PersistentText(step) + ")");
+    settle("after a CPU write");
+
+    std::vector<float> stored(Width * Height);
+    for (std::uint32_t texel = 0; texel < Width * Height; ++texel) stored[texel] = -1.0f - static_cast<float>(texel);
+    AgcDriver::GuestMemory::Write(AddressOf(block.Texels(11)), std::as_bytes(std::span(stored)));
+    step = sample(result, 11, Row(stored.data()), "texture memory stored by the driver");
+    expectResolved(step, "texture memory stored by the driver");
+    settle("after a driver store");
+
+    SetOutput(block.Texels(13));
+    const auto writer = Compile(device, block);
+    SetOutput(Output.data());
+    static_cast<void>(Dispatch(device, writer, 7));
+    const auto beforeWritten = Graphics::PersistentTableCounted();
+    const auto sampledWritten = Dispatch(device, result, 13);
+    step = PersistentStep(beforeWritten);
+    Graphics::CompletePendingCpuWrites(context, AddressOf(block.Texels(13)), TextureBytes);
+    const std::vector<float> written(block.Texels(13), block.Texels(13) + Width * Height);
+    Require(std::bit_cast<std::uint32_t>(written[0]) == Row(block.Texels(7))[0], "persistent tables: " + mode + "the dispatch writing into an entry's texels stored the wrong values");
+    judge(sampledWritten == Row(written.data()), step, "texture memory written by a dispatch");
+    expectResolved(step, "texture memory written by a dispatch");
+    settle("after a dispatch wrote an entry");
+
+    Store(device, block, 23);
+    std::vector<float> imaged(Width);
+    for (std::uint32_t x = 0; x < Width; ++x) imaged[x] = -4.0f - static_cast<float>(x);
+    step = sample(result, 23, Row(imaged.data()), "a texture an image store left results pending over");
+    if (!fromStorage) expectResolved(step, "a texture an image store left results pending over");
+    Graphics::StorageTexture::FlushPending(AddressOf(block.Texels(23)), TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    settle("after an image store");
+
+    if (fromStorage && !naive) {
+        constexpr std::uint32_t OffKeyRecord = 15;
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, true);
+        const auto offKeyStarted = Graphics::ImageTableReuses();
+        const auto offKeyBefore = Graphics::PersistentTableCounted();
+        Store(device, block, OffKeyRecord, StoreCode, Format32UInt);
+        std::vector<float> offKeyTexels(Width);
+        for (std::uint32_t x = 0; x < Width; ++x) offKeyTexels[x] = -4.0f - static_cast<float>(x);
+        static_cast<void>(sample(result, OffKeyRecord, Row(offKeyTexels.data()), "a texture an image store of another format left results pending over"));
+        static_cast<void>(sample(result, OffKeyRecord, Row(offKeyTexels.data()), "a second build while another format's image is pending over a texture"));
+        const auto offKeyMade = PersistentStep(offKeyBefore);
+        Graphics::StorageTexture::FlushPending(AddressOf(block.Texels(OffKeyRecord)), TextureBytes, nullptr, "test");
+        device.WaitIdle();
+        static_cast<void>(sample(result, OffKeyRecord, Row(offKeyTexels.data()), "a texture whose other-format image no longer holds results"));
+        static_cast<void>(sample(result, OffKeyRecord, Row(offKeyTexels.data()), "a second build after another format's image flushed"));
+        const auto offKeyDone = Graphics::ImageTableReuses();
+        std::printf("persistent tables, %sa view over another format's pending image: %llu off-key records, %llu views verified, %llu mismatched\n", mode.c_str(), static_cast<unsigned long long>(offKeyMade.offKeyViews), static_cast<unsigned long long>(offKeyDone.viewsVerified - offKeyStarted.viewsVerified), static_cast<unsigned long long>(offKeyDone.viewsMismatched - offKeyStarted.viewsMismatched));
+        Require(offKeyMade.offKeyViews != 0u, "persistent tables: " + mode + "no record held a view over a storage image of another format than the lookup's, so the off-key case tests nothing (" + PersistentText(offKeyMade) + ")");
+        Require(offKeyDone.viewsMismatched == offKeyStarted.viewsMismatched, "persistent tables: " + mode + "a record served a view over another format's image after its results flushed, where the lookup returns the image of the T#'s own format");
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, false);
+        settle("after a view over another format's image");
+    }
+
+    if (fromStorage && !naive && !verifyAll && !strictViews) {
+        constexpr std::uint32_t Unrelated = 63;
+        const auto beforeQuiet = Graphics::PersistentTableCounted();
+        static_cast<void>(sample(result, 3, Row(block.Texels(3)), "a quiet build before an unrelated storage image is made"));
+        const auto quietViews = PersistentStep(beforeQuiet);
+        Store(device, block, Unrelated);
+        const auto beforeMade = Graphics::PersistentTableCounted();
+        static_cast<void>(sample(result, 3, Row(block.Texels(3)), "a build after an unrelated storage image was made"));
+        const auto madeViews = PersistentStep(beforeMade);
+        std::printf("persistent tables, %sviews after an unrelated storage image was made: before %s; after %s\n", mode.c_str(), PersistentText(quietViews).c_str(), PersistentText(madeViews).c_str());
+        Require(quietViews.servedViews != 0u && madeViews.servedViews != 0u, "persistent tables: " + mode + "the views were refused after a storage image that no entry views was made (" + PersistentText(madeViews) + ")");
+        settle("after an unrelated storage image was made");
+    }
+
+    const auto beforeEpoch = Graphics::PersistentTableCounted();
+    static_cast<void>(sample(result, 7, Row(block.Texels(7)), "a quiet build before a new collect epoch"));
+    const auto quiet = PersistentStep(beforeEpoch);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    step = sample(result, 7, Row(block.Texels(7)), "a new collect epoch with nothing written");
+    std::printf("persistent tables, %sthe quiet build before a new collect epoch: %s; the first build of the new epoch: %s\n", mode.c_str(), PersistentText(quiet).c_str(), PersistentText(step).c_str());
+    if (!naive && !verifyAll) {
+        Require(!fromStorage || quiet.servedViews != 0u, "persistent tables: " + mode + "no storage-image view was served before the new collect epoch, so the epoch case tests nothing (" + PersistentText(quiet) + ")");
+        Require(strictViews ? step.servedViews == 0u : (!fromStorage || step.servedViews != 0u), "persistent tables: " + mode + (strictViews ? "the first build of a new collect epoch with nothing written proved a storage-image view no lookup of that epoch made (" : "the first build of a new collect epoch with nothing written served no storage-image view after collecting their ranges (") + PersistentText(step) + ")");
+    }
+    settle("after a new collect epoch with nothing written");
+
+    if (fromStorage && !naive && !verifyAll) {
+        constexpr std::uint32_t SharedBase = 9;
+        auto* words = block.Table() + SharedBase * (Stride / 4u) + 4u;
+        const auto halved = ImageWithHeight(block.Texels(SharedBase), Height / 2u);
+        std::copy(halved.begin(), halved.end(), words);
+        const auto other = Compile(device, block);
+        SetRecord(block, SharedBase, SharedBase);
+        const auto beforeShared = Graphics::PersistentTableCounted();
+        const auto sharedStarted = Graphics::ImageTableReuses();
+        if (!strictViews) Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, true);
+        static_cast<void>(sample(result, 3, Row(block.Texels(3)), "a quiet build before another table views a texture's base in another size"));
+        const auto alone = PersistentStep(beforeShared);
+        static_cast<void>(sample(other, SharedBase, Row(block.Texels(SharedBase)), "another table viewing a texture's base in another size"));
+        step = sample(result, SharedBase, Row(block.Texels(SharedBase)), "the first table after another table viewed its texture's base in another size");
+        std::printf("persistent tables, %sviews of one base in two sizes: before %s; after %s\n", mode.c_str(), PersistentText(alone).c_str(), PersistentText(step).c_str());
+        if (strictViews) {
+            Require(alone.servedViews != 0u && step.servedViews < alone.servedViews && step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::Refused)] >= 1u, "persistent tables: " + mode + "a view was proved while another table's view of the same base address in another size was recorded (" + PersistentText(step) + ")");
+        } else {
+            const auto sharedDone = Graphics::ImageTableReuses();
+            Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyTableViews, false);
+            Require(alone.servedViews != 0u && step.servedViews != 0u, "persistent tables: " + mode + "no view was served around another table's view of the same base address in another size (" + PersistentText(step) + ")");
+            Require(sharedDone.viewsVerified > sharedStarted.viewsVerified && sharedDone.viewsMismatched == sharedStarted.viewsMismatched, "persistent tables: " + mode + "a view served beside another table's view of the same base address in another size returned another texture than the lookup (" + std::to_string(sharedDone.viewsMismatched - sharedStarted.viewsMismatched) + " mismatches in " + std::to_string(sharedDone.viewsVerified - sharedStarted.viewsVerified) + " checks)");
+        }
+        if (strictViews) unprovable += 1u;
+        settle("after another table viewed a texture's base in another size");
+    }
+
+    Graphics::ReleaseTextureCaches(~std::uint64_t{0});
+    Fill(block, 29, 0.875f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    step = sample(result, 29, Row(block.Texels(29)), "an image made again at the same address");
+    expectResolved(step, "an image made again at the same address");
+    settle("after the images were made again");
+
+    const auto unwatched = AddressOf(block.Texels(25));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> unwatchedRange{{{unwatched, unwatched + TextureBytes}}};
+    AgcDriver::GuestMemory::Unwatch(unwatched, TextureBytes);
+    Fill(block, 25, 0.375f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    step = sample(result, 25, Row(block.Texels(25)), "a texture range written by the CPU after it left the write watch");
+    expectResolved(step, "a texture range written by the CPU after it left the write watch");
+    AgcDriver::GuestMemory::Rewatch(unwatchedRange);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    unprovable += TexturesPerPage;
+    settle("after a texture range left the write watch and came back");
+
+    const auto imported = AddressOf(block.Texels(35));
+    if (AgcDriver::GuestMemory::ImportWatched(imported, TextureBytes, [] { return true; }, true)) {
+        step = sample(result, 35, Row(block.Texels(35)), "a texture range imported again");
+        if (!fromStorage || strictViews) expectResolved(step, "a texture range imported again");
+        settle("after an import");
+    } else {
+        std::puts("the import of a texture range was refused: the import case is not tested");
+    }
+
+    const auto forgetsBefore = AgcDriver::GuestMemory::WriteIndexCounted().bySource[static_cast<std::size_t>(AgcDriver::GuestMemory::WriteBumpSource::Forget)];
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block.Table());
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block.Table(), block.Registered(), true, true, true);
+    }
+    const bool forgotten = AgcDriver::GuestMemory::WriteIndexCounted().bySource[static_cast<std::size_t>(AgcDriver::GuestMemory::WriteBumpSource::Forget)] > forgetsBefore;
+    step = sample(result, 31, Row(block.Texels(31)), "the table and its textures unmapped and mapped again");
+    if (forgotten) expectResolved(step, "the table and its textures unmapped and mapped again");
+    else std::puts("the guest allocation change sent no forget event: the remap case checks only the texels");
+    settle("after a remap");
+
+    AgcDriver::GuestMemory::Unwatch(AddressOf(block.Table()), Records * Stride);
+    step = sample(result, 33, Row(block.Texels(33)), "the table's pages left the write watch");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> tableRange{{{AddressOf(block.Table()), AddressOf(block.Table()) + Records * Stride}}};
+    AgcDriver::GuestMemory::Rewatch(tableRange);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    settle("after the table's pages came back to the write watch");
+
+    SetRecord(block, 19, Moved);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto moved = Compile(device, block);
+    step = sample(moved, 19, Row(block.Texels(Moved)), "a T# rewritten to another texture");
+    if (!naive && !verifyAll) Require(step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::New)] >= 1u, "persistent tables: " + mode + "the rewritten T# was served from another entry's record (" + PersistentText(step) + ")");
+    static_cast<void>(sample(result, 19, Row(block.Texels(19)), "the table that still holds the old T#"));
+    static_cast<void>(sample(moved, 21, Row(block.Texels(21)), "the rewritten table's other entries"));
+
+#ifdef _WIN32
+    {
+        constexpr std::uint32_t ZeroedRecord = 37;
+        ZeroableBlock zone;
+        for (std::uint32_t texel = 0; texel < Width * Height; ++texel) zone.Texels()[texel] = 0.25f + static_cast<float>(texel);
+        SetRecord(block, ZeroedRecord, ZeroedRecord);
+        const auto words = Image(zone.Texels());
+        std::copy(words.begin(), words.end(), block.Table() + ZeroedRecord * (Stride / 4u) + 4u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto zeroedTable = Compile(device, block);
+        for (std::uint64_t build = 0; build <= CpuWriteResolutions + 1u; ++build) static_cast<void>(sample(zeroedTable, ZeroedRecord, Row(zone.Texels()), "a table over the block to be mapped to the zero page"));
+        const auto forgetSource = static_cast<std::size_t>(AgcDriver::GuestMemory::WriteBumpSource::Forget);
+        const auto forgetsBefore = AgcDriver::GuestMemory::WriteIndexCounted().bySource[forgetSource];
+        GuestArena::GuestArenaMapZero_nid_postfix(zone.Base(), ZeroableBlock::Granule);
+        const bool observed = AgcDriver::GuestMemory::WriteIndexCounted().bySource[forgetSource] > forgetsBefore;
+        const std::vector<float> zeros(Width * Height, 0.0f);
+        step = sample(zeroedTable, ZeroedRecord, Row(zeros.data()), "a texture's block mapped to the zero page with nothing written");
+        if (observed) expectResolved(step, "a texture's block mapped to the zero page with nothing written");
+        else std::puts("mapping the zero page sent no forget event: the zero-page case checks only the texels");
+        SetRecord(block, ZeroedRecord, ZeroedRecord);
+    }
+#endif
+
+    if (probed) {
+        const auto probeTotals = PersistSince(probeStart);
+        if (!verifyAll) {
+            const auto classEntries = probeTotals.firstEntries + probeTotals.unchanged + probeTotals.newWords + probeTotals.otherTexture + probeTotals.sourceWritten + probeTotals.perUseCopy + probeTotals.shaderWritten;
+            Require(outcomeTotal(probeTotals) == classEntries, "persistent tables: " + mode + "the probe counted " + std::to_string(outcomeTotal(probeTotals)) + " entries by what the persistent path did and " + std::to_string(classEntries) + " against the last build at the address");
+            std::uint64_t bucketed = 0;
+            for (const auto builds : probeTotals.deltaBuilds) bucketed += builds;
+            Require(bucketed == probeTotals.builds, "persistent tables: " + mode + "the probe put " + std::to_string(bucketed) + " of " + std::to_string(probeTotals.builds) + " builds in a bucket of changed entries");
+            Require(probeTotals.deltaBuilds[1] >= 1u, "persistent tables: " + mode + "no quiet build was counted as a build with no changed entry");
+        }
+        Graphics::SetPersistTableMinimumEntriesForTest(0);
+    }
+    const auto totals = PersistentStep(start);
+    std::string staleList;
+    for (const auto& what : stale) staleList += " " + what + ";";
+    std::printf("persistent tables, %s%zu stale cases:%s %s\n", mode.c_str(), stale.size(), stale.empty() ? " none;" : staleList.c_str(), PersistentText(totals).c_str());
+    if (verifyAll) {
+        Require(totals.verified > 0u, "persistent tables: " + mode + "the verify mode checked no record");
+        if (naive) Require(totals.mismatched > 0u, "persistent tables: " + mode + "the verify mode found no mismatch while the write events were broken");
+        else Require(totals.mismatched == 0u, "persistent tables: " + mode + "the verify mode found " + std::to_string(totals.mismatched) + " records that a full resolve disagrees with");
+    } else if (naive) {
+        const auto went = [&](const char* what) { return std::find(stale.begin(), stale.end(), std::string(what)) != stale.end(); };
+        Require(went("texture memory written by the CPU"), "persistent tables: " + mode + "the cache with its write events broken did not sample old texels after a CPU write, so the CPU case tests nothing");
+        if (!fromStorage) {
+            for (const char* what : {"texture memory stored by the driver", "a texture range written by the CPU after it left the write watch"}) {
+                Require(went(what), "persistent tables: " + mode + "the cache with its write events broken did not sample old texels in the case '" + what + "', so the case tests nothing");
+            }
+        }
+    }
+    Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyPersistTables, false);
+    Graphics::SetPersistentVerifyRotationForTest(0);
+    Graphics::SetPersistentTableMinimumEntriesForTest(0);
+    Graphics::SetViewProofMinimumEntriesForTest(0);
+    Graphics::ClearPersistentTablesForTest();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Graphics::ClearCachedTextures(device.Device());
+    }
+    Graphics::SampledFromStorageForTest(true);
+    return true;
+}
+
+void CheckPersistentSuite() {
+    if (!PersistentSuite()) return;
+    const auto stats = AgcDriver::Graphics::PersistentTableCounted();
+    std::printf("persistent tables in this run: %s\n", PersistentText(stats).c_str());
+    Require(stats.builds > 0u, "persistent tables: the run with APS5_PERSIST_TABLE_MIN_ENTRIES set built no table on the persistent path");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
+        if (selected == "persistent" || selected == "persistent-verify") {
+            const bool verifyAll = selected == "persistent-verify";
+            GuestBlock viewedBlock;
+            GuestBlock snapshotBlock(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            if (!RunPersistentTables(*device, viewedBlock, true, verifyAll)) return VulkanTestSkipped;
+            if (!RunPersistentTables(*device, snapshotBlock, false, verifyAll)) return VulkanTestSkipped;
+            std::puts("persistent image table tests passed");
+            return 0;
+        }
+        if (selected == "persist-counters") {
+            GuestBlock shared;
+            GuestBlock plain;
+            GuestBlock snapshotShared;
+            GuestBlock snapshotPlain;
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            if (!RunPersistCounters(*device, shared, plain, true)) return VulkanTestSkipped;
+            if (!RunPersistCounters(*device, snapshotShared, snapshotPlain, false)) return VulkanTestSkipped;
+            std::puts(std::getenv("APS5_PROFILE_DRAW") != nullptr ? "persistent table counter tests passed" : "persistent table counters stay at zero without APS5_PROFILE_DRAW");
+            return 0;
+        }
         if (selected == "--untracked-mutation") {
             GuestBlock block;
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             RunUntrackedImageTableMutation(*device, block);
+            CheckPersistentSuite();
             std::puts("untracked image table mutation test passed");
             return 0;
         }
@@ -958,6 +1499,7 @@ int main(int argc, char** argv) {
             if (!tested) return VulkanTestSkipped;
             auto name = selected.substr(2);
             std::replace(name.begin(), name.end(), '-', ' ');
+            CheckPersistentSuite();
             std::puts(("image table reuse: the " + name + " test passed").c_str());
             return 0;
         }
@@ -971,6 +1513,7 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             if (!RunEntryLimit(*device, viewed)) return VulkanTestSkipped;
+            CheckPersistentSuite();
             std::puts("image table reuse: the entry limit test passed");
             return 0;
         }
@@ -1012,6 +1555,7 @@ int main(int argc, char** argv) {
         RunViewedStore(*device, viewedProof, plainProof, true);
         RunViewedStore(*device, viewedDcc, plainDcc, true, 1);
         RunViewedStore(*device, viewedKilled, plainKilled, true, 2);
+        CheckPersistentSuite();
         std::puts("image table reuse tests passed");
         return 0;
     } catch (const std::exception& error) {

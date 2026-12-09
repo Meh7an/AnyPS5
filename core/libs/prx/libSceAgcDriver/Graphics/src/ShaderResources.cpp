@@ -579,9 +579,9 @@ struct TextureCounters {
     std::atomic<std::int64_t> lastReport{0};
 };
 
-enum class TableOutcome : std::size_t { Reused, NoEpoch, WrittenEntries, NoSlot, StateEpoch, StateUnwatched, StateAllocations, StateDepth, WriteLanded, VariantChanged, PendingOverlap, ElementChanged, EntryEvicted, Count };
+enum class TableOutcome : std::size_t { Reused, NoEpoch, WrittenEntries, NoSlot, StateEpoch, StateUnwatched, StateAllocations, StateDepth, WriteLanded, VariantChanged, PendingOverlap, ElementChanged, EntryEvicted, Persistent, Count };
 constexpr std::size_t TableOutcomeCount = static_cast<std::size_t>(TableOutcome::Count);
-constexpr std::array<const char*, TableOutcomeCount> TableOutcomeNames{"reused", "no epoch", "written entries", "no slot", "epoch moved", "unwatch serial moved", "allocations moved", "depth surfaces moved", "pending write landed", "variants changed", "pending overlap", "entry changed", "cache entry gone"};
+constexpr std::array<const char*, TableOutcomeCount> TableOutcomeNames{"reused", "no epoch", "written entries", "no slot", "epoch moved", "unwatch serial moved", "allocations moved", "depth surfaces moved", "pending write landed", "variants changed", "pending overlap", "entry changed", "cache entry gone", "persistent"};
 enum class TableKept : std::size_t { Kept, NotReusable, NothingKept, StateMoved, PendingOverlap, Count };
 constexpr std::size_t TableKeptCount = static_cast<std::size_t>(TableKept::Count);
 constexpr std::array<const char*, TableKeptCount> TableKeptNames{"kept", "not reusable", "nothing to keep", "state moved", "pending overlap"};
@@ -1218,6 +1218,9 @@ void reportStorageChurn() {
     AgcDriver::ProfilePrint_nid_no_patch("[storage-churn] (cumulative) distinct storage surfaces %llu (%.1f MiB budget bytes): ever written by a shader %llu (%.1f MiB); never written, read through sampling or storage reads %llu (%.1f MiB), of them only sampled from storage %llu (%.1f MiB); made by other calls only %llu (%.1f MiB); %llu not tracked past the set bound; never-written surfaces by format, largest first:%s\n", static_cast<unsigned long long>(everything.images), mib(everything), static_cast<unsigned long long>(written.images), mib(written), static_cast<unsigned long long>(readOnly.images), mib(readOnly), static_cast<unsigned long long>(onlySampled.images), mib(onlySampled), static_cast<unsigned long long>(otherOnly.images), mib(otherOnly), count(churn.seenOverflow), byFormat.c_str());
 }
 
+void reportPersistTables();
+void reportPersistentTables();
+
 void reportTextureCounters() {
     if (!TextureCountersReported()) return;
     auto& counters = TextureCounts();
@@ -1326,6 +1329,8 @@ void reportTextureCounters() {
     AgcDriver::ProfilePrint_nid_no_patch("[tables] entries resolved fresh that cannot be proved by a write stamp, by first failing reason:%s all reasons that applied:%s parallel compares: %llu table passes, %llu entries compared ahead, %llu results used by a lookup, %llu of the compared ones differed; %llu lookups skipped on a compare proof, %llu compare proofs refused\n", liveWhy.c_str(), liveHas.c_str(), count(tables.precompareRuns), count(tables.precompareCompared), count(tables.precompareUsed), count(tables.precompareDiffered), count(tables.lookupsSkipped), count(tables.skipsRefused));
     AgcDriver::ProfilePrint_nid_no_patch("[tables] entries that no write stamp proves, by the reasons that applied together:%s memory not watched, by where it lies:%s\n", liveCross.c_str(), watchGaps.c_str());
     AgcDriver::ProfilePrint_nid_no_patch("[tables] build phases of resolved tables:%s state parts that differed from a remembered table's:%s after a resolve:%s changed entries: %llu in %llu tables; entries of kept tables: %llu, of them live %llu, substitutes %llu, partners %llu, rejected %llu; slots evicted by newer tables: %llu\n", phases.c_str(), differs.c_str(), remembered.c_str(), count(tables.changedElements), count(tables.changedTables), count(tables.keptElements), count(tables.liveElements), count(tables.substituteElements), count(tables.partnerElements), count(tables.rejectedElements), count(tables.slotsEvicted));
+    reportPersistTables();
+    reportPersistentTables();
 }
 
 // What the sampled-texture lookups on this thread proved their returned objects current against,
@@ -1368,6 +1373,11 @@ void logLookup(const LookupRecord& record) {
         if (buildLookupsStart != NoBuildLookups) buildLookupsStart -= dropped;
     }
     log.push_back(record);
+}
+
+void reserveLookupLog(std::size_t extra) {
+    auto& log = lookupLog();
+    log.reserve(log.size() + extra);
 }
 
 class BuildLookups {
@@ -4018,6 +4028,815 @@ std::size_t NoteTableSight(const ShaderRecompiler::DescriptorBinding& binding) {
     return sight;
 }
 
+constexpr std::uint32_t PersistTableDefaultEntries = 20000;
+constexpr std::size_t PersistAddressLimit = 16;
+constexpr std::size_t PersistExampleLimit = 16;
+constexpr std::size_t PersistCheckedLimit = std::size_t{1} << 22u;
+constexpr std::uint32_t PersistNoElement = std::numeric_limits<std::uint32_t>::max();
+
+std::atomic<std::uint32_t> persistTableMinimumEntries{PersistTableDefaultEntries};
+
+enum class PersistClass : std::uint8_t { FirstBuild, Unchanged, NewWords, OtherTexture, SourceWritten, PerUseCopy, ShaderWritten, Count };
+constexpr std::size_t PersistClassCount = static_cast<std::size_t>(PersistClass::Count);
+constexpr std::array<const char*, PersistClassCount> PersistClassNames{"first build at the address", "unchanged", "new T# words", "same words, other texture", "same words, storage source written", "same words, per-use copy", "written by the shader"};
+constexpr std::size_t PersistGapCount = static_cast<std::size_t>(GuestMemory::WatchGap::Count);
+constexpr std::array<const char*, PersistGapCount> PersistGapNames{"outside the tracker", "user arena uncovered", "mapper window uncovered", "host region", "covered"};
+
+enum class PersistOutcome : std::uint8_t { ServedStamped, ServedCompared, ServedView, New, Gone, Named, Cache, Landed, Verify, Unswept, ComparedGate, ViewGate, ViewImports, ViewCreated, ViewState, ViewSize, ViewOffKey, ViewUnstable, ViewSource, ViewProofRefused, ComparedProofRefused, ViewCollect, Other, Count };
+constexpr std::size_t PersistOutcomeCount = static_cast<std::size_t>(PersistOutcome::Count);
+constexpr std::array<const char*, PersistOutcomeCount> PersistOutcomeNames{"served stamp-proved", "served compared", "served view", "no record", "texture ended", "named by a write event", "cache entry gone", "pending write landed", "verify sample", "stamp-proved record not yet swept", "compared record: compare skip off or serials moved", "view record: views off or serials moved", "view record: import set moved", "view record: a storage image was made", "view record: table state not its own", "view record: base shared by another size", "view record: image not the lookup's by key", "view record: marked unstable", "view record: source gone or pending DCC image", "view proof refused", "compare skip refused", "view record: range not collectable", "not planned"};
+constexpr std::size_t PersistDeltaBuckets = 6;
+constexpr std::array<const char*, PersistDeltaBuckets> PersistDeltaNames{"first build at the address", "0 entries changed", "1-9", "10-99", "100-999", "1,000 or more"};
+
+struct PersistCounters {
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> firstBuilds{0};
+    std::atomic<std::uint64_t> addresses{0};
+    std::atomic<std::uint64_t> addressesDropped{0};
+    std::array<std::atomic<std::uint64_t>, PersistClassCount> entries{};
+    std::array<std::atomic<std::uint64_t>, PersistClassCount> loopNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, PersistClassCount> compareNanoseconds{};
+    std::atomic<std::uint64_t> droppedWords{0};
+    std::atomic<std::uint64_t> tableBlocks{0};
+    std::atomic<std::uint64_t> blocksWritten{0};
+    std::atomic<std::uint64_t> blocksCpuWritten{0};
+    std::atomic<std::uint64_t> blocksUnknown{0};
+    std::atomic<std::uint64_t> totalNanoseconds{0};
+    std::atomic<std::uint64_t> flushNanoseconds{0};
+    std::atomic<std::uint64_t> skipNanoseconds{0};
+    std::array<std::atomic<std::uint64_t>, PersistGapCount> tableSpans{};
+    std::array<std::atomic<std::uint64_t>, PersistGapCount> tableSpanBytes{};
+    std::array<std::atomic<std::uint64_t>, PersistGapCount> textureRanges{};
+    std::array<std::atomic<std::uint64_t>, PersistGapCount> textureBytes{};
+    std::array<std::atomic<std::uint64_t>, PersistGapCount> dccRanges{};
+    std::atomic<std::uint64_t> storageViews{0};
+    std::atomic<std::uint64_t> undecodable{0};
+    std::array<std::array<std::atomic<std::uint64_t>, 2>, PersistOutcomeCount> outcomeEntries{};
+    std::array<std::atomic<std::uint64_t>, PersistOutcomeCount> outcomeNanoseconds{};
+    std::array<std::atomic<std::uint64_t>, PersistDeltaBuckets> deltaBuilds{};
+    std::array<std::atomic<std::uint64_t>, PersistDeltaBuckets> deltaEntries{};
+    std::array<std::atomic<std::uint64_t>, PersistDeltaBuckets> deltaNanoseconds{};
+};
+
+PersistCounters& PersistCounts() {
+    static PersistCounters counters;
+    return counters;
+}
+
+struct PersistEntry {
+    std::uint64_t hash = 0;
+    std::weak_ptr<Texture> texture;
+    std::uint64_t sourceVersion = 0;
+    bool bound = false;
+};
+
+struct PersistAddress {
+    std::uint64_t key = 0;
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t windowBuilds = 0;
+    std::uint64_t lastUse = 0;
+    std::vector<PersistEntry> entries;
+};
+
+struct PersistStore {
+    std::mutex mutex;
+    std::vector<PersistAddress> addresses;
+    std::uint64_t uses = 0;
+    std::unordered_set<std::uint64_t> checked;
+    std::vector<std::string> examples;
+};
+
+PersistStore& PersistTables() {
+    static PersistStore store;
+    return store;
+}
+
+std::uint64_t PersistMix(std::uint64_t value) {
+    value ^= value >> 30u;
+    value *= 0xbf58476d1ce4e5b9ull;
+    value ^= value >> 27u;
+    value *= 0x94d049bb133111ebull;
+    return value ^ (value >> 31u);
+}
+
+class PersistTableProbe {
+public:
+    PersistTableProbe(bool profiled, const ShaderRecompiler::DescriptorBinding& binding, std::span<const std::uint32_t> map, const std::vector<std::size_t>& elementTextures, const std::vector<std::shared_ptr<Texture>>& textures, const ShaderRecompiler::RecompileResult* program)
+        : active(profiled && binding.count >= persistTableMinimumEntries.load(std::memory_order_relaxed)), binding(binding), map(map), elementTextures(elementTextures), textures(textures), program(program) {
+        if (!active) return;
+        elementNanoseconds.assign(binding.count, 0);
+        start = std::chrono::steady_clock::now();
+    }
+    PersistTableProbe(const PersistTableProbe&) = delete;
+    PersistTableProbe& operator=(const PersistTableProbe&) = delete;
+
+    void Mark(std::uint32_t element) {
+        if (!active) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (current < elementNanoseconds.size()) elementNanoseconds[current] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+        current = element;
+        last = now;
+    }
+
+    void NoteCompared(std::uint32_t element, std::uint64_t bytes) {
+        if (active) compared.emplace_back(element, bytes);
+    }
+
+    bool Active() const {
+        return active;
+    }
+
+    void NoteOutcomes(std::vector<std::uint8_t>&& value) {
+        if (active) outcomes = std::move(value);
+    }
+
+    void Finish(const std::array<double, TablePhaseCount>& ms) {
+        if (!active) return;
+        current = PersistNoElement;
+        const auto total =static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        if (map.size() >= ShaderRecompiler::ImageTableAbi::HeaderWords) {
+            const auto tables = map[ShaderRecompiler::ImageTableAbi::HeaderTableCount];
+            for (std::uint32_t index = 0; index < tables; ++index) {
+                const auto header = ShaderRecompiler::ImageTableAbi::TableHeader(index);
+                if (static_cast<std::size_t>(header) + ShaderRecompiler::ImageTableAbi::TableWords > map.size()) break;
+                const auto base = static_cast<std::uint64_t>(map[header + ShaderRecompiler::ImageTableAbi::TableBaseLow]) | (static_cast<std::uint64_t>(map[header + ShaderRecompiler::ImageTableAbi::TableBaseHigh]) << 32u);
+                const auto size = static_cast<std::uint64_t>(map[header + ShaderRecompiler::ImageTableAbi::TableSizeLow]) | (static_cast<std::uint64_t>(map[header + ShaderRecompiler::ImageTableAbi::TableSizeHigh]) << 32u);
+                if (base != 0 && size != 0) spans.emplace_back(base, size);
+            }
+        }
+        if (spans.empty()) return;
+        std::sort(spans.begin(), spans.end());
+        spans.erase(std::unique(spans.begin(), spans.end()), spans.end());
+        auto key = 14695981039346656037ull;
+        for (const auto& [base, size] : spans) key = PersistMix(key ^ base) ^ PersistMix(size);
+        struct Seen {
+            std::uint64_t hash;
+            std::uint32_t element;
+            const std::shared_ptr<Texture>* texture;
+            std::uint64_t sourceVersion;
+            bool written;
+            bool perUse;
+        };
+        std::vector<Seen> seen;
+        seen.reserve(binding.count);
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 8u;
+            const auto shape = element < binding.imageShapes.size() ? static_cast<std::uint64_t>(binding.imageShapes[element]) : 0u;
+            const auto depth = element < binding.imageDepthCompare.size() && binding.imageDepthCompare[element] ? 1u : 0u;
+            const auto hash = PersistMix(hashWords(14695981039346656037ull, words, 8) ^ (shape << 1u) ^ depth);
+            const auto index = element < elementTextures.size() ? elementTextures[element] : std::numeric_limits<std::size_t>::max();
+            const auto* texture = index < textures.size() && textures[index] != nullptr ? &textures[index] : nullptr;
+            const StorageTexture* source = texture != nullptr ? (*texture)->SharedStorageSource().get() : nullptr;
+            const bool written = element < binding.imageWritten.size() && binding.imageWritten[element];
+            const bool perUse = texture != nullptr && ((*texture)->IsDepthCopy() || (*texture)->RefreshedPerUse());
+            seen.push_back({hash, element, texture, source != nullptr ? source->Version() : 0u, written, perUse});
+        }
+        std::sort(seen.begin(), seen.end(), [](const Seen& left, const Seen& right) { return left.hash < right.hash; });
+        std::vector<PersistClass> classes(binding.count, PersistClass::FirstBuild);
+        std::vector<std::uint32_t> checks;
+        bool first = false;
+        std::uint64_t previousGeneration = 0;
+        std::uint64_t dropped = 0;
+        const auto generation = GuestMemory::TrackerGeneration();
+        auto& counts = PersistCounts();
+        {
+            auto& store = PersistTables();
+            std::lock_guard lock(store.mutex);
+            auto found = std::find_if(store.addresses.begin(), store.addresses.end(), [&](const PersistAddress& address) { return address.key == key; });
+            if (found == store.addresses.end()) {
+                first = true;
+                if (store.addresses.size() >= PersistAddressLimit) {
+                    store.addresses.erase(std::min_element(store.addresses.begin(), store.addresses.end(), [](const PersistAddress& left, const PersistAddress& right) { return left.lastUse < right.lastUse; }));
+                    counts.addressesDropped.fetch_add(1, std::memory_order_relaxed);
+                }
+                PersistAddress fresh;
+                fresh.key = key;
+                fresh.base = spans.front().first;
+                for (const auto& span : spans) fresh.bytes += span.second;
+                store.addresses.push_back(std::move(fresh));
+                found = store.addresses.end() - 1;
+                counts.addresses.fetch_add(1, std::memory_order_relaxed);
+            }
+            auto& record = *found;
+            record.lastUse = ++store.uses;
+            ++record.windowBuilds;
+            previousGeneration = record.generation;
+            record.generation = generation;
+            std::vector<bool> matched(record.entries.size(), false);
+            std::size_t cursor = 0;
+            for (const auto& entry : seen) {
+                auto& kind = classes[entry.element];
+                if (first) {
+                    kind = entry.written ? PersistClass::ShaderWritten : PersistClass::FirstBuild;
+                    checks.push_back(entry.element);
+                    continue;
+                }
+                while (cursor < record.entries.size() && record.entries[cursor].hash < entry.hash) ++cursor;
+                std::size_t at = cursor;
+                while (at < record.entries.size() && record.entries[at].hash == entry.hash && matched[at]) ++at;
+                const bool same = at < record.entries.size() && record.entries[at].hash == entry.hash;
+                if (same) matched[at] = true;
+                if (entry.written) {
+                    kind = PersistClass::ShaderWritten;
+                } else if (!same) {
+                    kind = PersistClass::NewWords;
+                    checks.push_back(entry.element);
+                } else {
+                    const auto& previous = record.entries[at];
+                    const bool bound = entry.texture != nullptr;
+                    const bool identical = bound && previous.bound && !previous.texture.owner_before(*entry.texture) && !entry.texture->owner_before(previous.texture);
+                    if (bound != previous.bound || (bound && !identical)) kind = PersistClass::OtherTexture;
+                    else if (bound && entry.perUse) kind = PersistClass::PerUseCopy;
+                    else if (bound && entry.sourceVersion != previous.sourceVersion) kind = PersistClass::SourceWritten;
+                    else kind = PersistClass::Unchanged;
+                }
+            }
+            dropped = static_cast<std::uint64_t>(std::count(matched.begin(), matched.end(), false));
+            std::vector<PersistEntry> entries;
+            entries.reserve(seen.size());
+            for (const auto& entry : seen) entries.push_back({entry.hash, entry.texture != nullptr ? std::weak_ptr<Texture>(*entry.texture) : std::weak_ptr<Texture>{}, entry.sourceVersion, entry.texture != nullptr});
+            record.entries = std::move(entries);
+            auto remaining = checks.begin();
+            for (const auto element : checks) {
+                const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 8u;
+                const auto rangeKey = PersistMix(hashWords(14695981039346656037ull, words, 8));
+                if (store.checked.size() >= PersistCheckedLimit || !store.checked.insert(rangeKey).second) continue;
+                *remaining++ = element;
+            }
+            checks.erase(remaining, checks.end());
+        }
+        counts.builds.fetch_add(1, std::memory_order_relaxed);
+        if (first) counts.firstBuilds.fetch_add(1, std::memory_order_relaxed);
+        counts.droppedWords.fetch_add(dropped, std::memory_order_relaxed);
+        std::array<std::uint64_t, PersistClassCount> comparedBytes{};
+        std::uint64_t comparedTotal = 0;
+        for (const auto& [element, bytes] : compared) {
+            if (element >= classes.size()) continue;
+            comparedBytes[static_cast<std::size_t>(classes[element])] += bytes;
+            comparedTotal += bytes;
+        }
+        const auto toNanoseconds = [](double milliseconds) { return static_cast<std::uint64_t>(milliseconds * 1e6); };
+        const auto compareNanoseconds = toNanoseconds(ms[static_cast<std::size_t>(TablePhase::Precompare)]);
+        std::uint64_t changedEntries = 0;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto kind = static_cast<std::size_t>(classes[element]);
+            counts.entries[kind].fetch_add(1, std::memory_order_relaxed);
+            counts.loopNanoseconds[kind].fetch_add(elementNanoseconds[element], std::memory_order_relaxed);
+            const bool unchanged = classes[element] == PersistClass::Unchanged;
+            if (!first && !unchanged) ++changedEntries;
+            const auto outcome = element < outcomes.size() ? static_cast<std::size_t>(outcomes[element]) : static_cast<std::size_t>(PersistOutcome::Other);
+            counts.outcomeEntries[outcome][unchanged ? 0u : 1u].fetch_add(1, std::memory_order_relaxed);
+            counts.outcomeNanoseconds[outcome].fetch_add(elementNanoseconds[element], std::memory_order_relaxed);
+        }
+        const std::size_t bucket = first ? 0u : changedEntries == 0 ? 1u : changedEntries < 10 ? 2u : changedEntries < 100 ? 3u : changedEntries < 1000 ? 4u : 5u;
+        counts.deltaBuilds[bucket].fetch_add(1, std::memory_order_relaxed);
+        counts.deltaEntries[bucket].fetch_add(changedEntries, std::memory_order_relaxed);
+        counts.deltaNanoseconds[bucket].fetch_add(total, std::memory_order_relaxed);
+        if (comparedTotal != 0) {
+            for (std::size_t kind = 0; kind < PersistClassCount; ++kind) counts.compareNanoseconds[kind].fetch_add(static_cast<std::uint64_t>(static_cast<double>(compareNanoseconds) * static_cast<double>(comparedBytes[kind]) / static_cast<double>(comparedTotal)), std::memory_order_relaxed);
+        }
+        counts.flushNanoseconds.fetch_add(toNanoseconds(ms[static_cast<std::size_t>(TablePhase::Flush)]), std::memory_order_relaxed);
+        counts.skipNanoseconds.fetch_add(toNanoseconds(ms[static_cast<std::size_t>(TablePhase::Skip)]), std::memory_order_relaxed);
+        counts.totalNanoseconds.fetch_add(total, std::memory_order_relaxed);
+        if (!first) countTableBlocks(previousGeneration);
+        if (first) {
+            for (const auto& [base, size] : spans) {
+                const auto gap = static_cast<std::size_t>(GuestMemory::WatchGapOf(base, static_cast<std::size_t>(size)));
+                counts.tableSpans[gap].fetch_add(1, std::memory_order_relaxed);
+                counts.tableSpanBytes[gap].fetch_add(size, std::memory_order_relaxed);
+                if (gap != static_cast<std::size_t>(GuestMemory::WatchGap::Covered)) example("table span", base, size, gap);
+            }
+        }
+        checkTextures(checks);
+    }
+
+private:
+    void countTableBlocks(std::uint64_t previousGeneration) {
+        if (program == nullptr) return;
+        auto ranges = program->imageTableRanges;
+        std::sort(ranges.begin(), ranges.end());
+        auto& counts = PersistCounts();
+        std::set<std::uint64_t> counted;
+        std::vector<std::uint64_t> generations;
+        std::vector<std::uint8_t> changed;
+        std::vector<std::uint8_t> cpu;
+        for (const auto& [base, size] : ranges) {
+            if (size == 0) continue;
+            const auto firstBlock = GuestMemory::WriteBlockOf(base);
+            const auto lastBlock = GuestMemory::WriteBlockOf(base + size - 1u);
+            const auto blocks = static_cast<std::size_t>(lastBlock - firstBlock + 1u);
+            generations.assign(blocks, previousGeneration);
+            changed.assign(blocks, GuestMemory::BlockWritten);
+            cpu.assign(blocks, 1u);
+            const bool known = previousGeneration != 0 && GuestMemory::ChangedBlocks(base, static_cast<std::size_t>(size), generations, changed, cpu);
+            for (std::size_t k = 0; k < blocks; ++k) {
+                if (!counted.insert(firstBlock + k).second) continue;
+                counts.tableBlocks.fetch_add(1, std::memory_order_relaxed);
+                if (!known) {
+                    counts.blocksUnknown.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (changed[k] == GuestMemory::BlockWritten) counts.blocksWritten.fetch_add(1, std::memory_order_relaxed);
+                if (cpu[k] != 0u) counts.blocksCpuWritten.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void checkTextures(const std::vector<std::uint32_t>& checks) {
+        auto& counts = PersistCounts();
+        for (const auto element : checks) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+            const auto index = element < elementTextures.size() ? elementTextures[element] : std::numeric_limits<std::size_t>::max();
+            if (index < textures.size() && textures[index] != nullptr && textures[index]->ViewsStorageImage()) counts.storageViews.fetch_add(1, std::memory_order_relaxed);
+            try {
+                const auto decoded = TryDecodeTextureResource(words);
+                if (decoded.rejection) {
+                    counts.undecodable.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto bytes = SurfaceGuestBytes(decoded.resource);
+                if (bytes == 0) {
+                    counts.undecodable.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto gap = static_cast<std::size_t>(GuestMemory::WatchGapOf(decoded.resource.baseAddress, static_cast<std::size_t>(bytes)));
+                counts.textureRanges[gap].fetch_add(1, std::memory_order_relaxed);
+                counts.textureBytes[gap].fetch_add(bytes, std::memory_order_relaxed);
+                if (gap != static_cast<std::size_t>(GuestMemory::WatchGap::Covered)) example("texture", decoded.resource.baseAddress, bytes, gap);
+                if (decoded.resource.dccAddress != 0) {
+                    const auto keyBytes = DccKeyBytes(bytes);
+                    const auto dccGap = static_cast<std::size_t>(GuestMemory::WatchGapOf(decoded.resource.dccAddress, keyBytes));
+                    counts.dccRanges[dccGap].fetch_add(1, std::memory_order_relaxed);
+                    if (dccGap != static_cast<std::size_t>(GuestMemory::WatchGap::Covered)) example("DCC keys", decoded.resource.dccAddress, keyBytes, dccGap);
+                }
+            } catch (const std::exception&) {
+                counts.undecodable.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    static void example(const char* what, std::uint64_t address, std::uint64_t bytes, std::size_t gap) {
+        auto& store = PersistTables();
+        std::lock_guard lock(store.mutex);
+        if (store.examples.size() >= PersistExampleLimit) return;
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s 0x%llx (%llu bytes, %s)", what, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), PersistGapNames[gap]);
+        store.examples.emplace_back(text);
+    }
+
+    bool active;
+    const ShaderRecompiler::DescriptorBinding& binding;
+    std::span<const std::uint32_t> map;
+    const std::vector<std::size_t>& elementTextures;
+    const std::vector<std::shared_ptr<Texture>>& textures;
+    const ShaderRecompiler::RecompileResult* program;
+    std::vector<std::uint64_t> elementNanoseconds;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> compared;
+    std::vector<std::uint8_t> outcomes;
+    std::size_t current = PersistNoElement;
+    std::chrono::steady_clock::time_point start{};
+    std::chrono::steady_clock::time_point last{};
+};
+
+void reportPersistTables() {
+    auto& counts = PersistCounts();
+    const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    if (count(counts.builds) == 0) return;
+    const auto ms = [](std::uint64_t nanoseconds) { return static_cast<double>(nanoseconds) / 1e6; };
+    std::string classes;
+    std::uint64_t accounted = 0;
+    for (std::size_t kind = 0; kind < PersistClassCount; ++kind) {
+        const auto loop = counts.loopNanoseconds[kind].load(std::memory_order_relaxed);
+        const auto compare = counts.compareNanoseconds[kind].load(std::memory_order_relaxed);
+        accounted += loop + compare;
+        char text[192];
+        std::snprintf(text, sizeof(text), " %s %llu (loop %.0f ms, compare-ahead %.0f ms);", PersistClassNames[kind], count(counts.entries[kind]), ms(loop), ms(compare));
+        classes += text;
+    }
+    const auto flush = counts.flushNanoseconds.load(std::memory_order_relaxed);
+    const auto skip = counts.skipNanoseconds.load(std::memory_order_relaxed);
+    const auto total = counts.totalNanoseconds.load(std::memory_order_relaxed);
+    const auto rest = total > accounted + flush + skip ? total - accounted - flush - skip : 0u;
+    AgcDriver::ProfilePrint_nid_no_patch("[persist-tables] tables of %u or more entries, since the start: %llu builds (%llu the first at their address), %llu addresses (%llu dropped from the %zu kept); entries against the last build at the same address:%s old words gone %llu; table blocks compared %llu: written %llu (CPU %llu), not watched %llu; time: total %.0f ms, key flush %.0f ms, view proofs and compare skips %.0f ms, rest of the table %.0f ms\n", persistTableMinimumEntries.load(std::memory_order_relaxed), count(counts.builds), count(counts.firstBuilds), count(counts.addresses), count(counts.addressesDropped), PersistAddressLimit, classes.c_str(), count(counts.droppedWords), count(counts.tableBlocks), count(counts.blocksWritten), count(counts.blocksCpuWritten), count(counts.blocksUnknown), ms(total), ms(flush), ms(skip), ms(rest));
+    std::string outcomes;
+    for (std::size_t outcome = 0; outcome < PersistOutcomeCount; ++outcome) {
+        const auto unchanged = count(counts.outcomeEntries[outcome][0]);
+        const auto changed = count(counts.outcomeEntries[outcome][1]);
+        if (unchanged + changed == 0) continue;
+        char text[256];
+        std::snprintf(text, sizeof(text), " %s %llu (%llu unchanged against the last build, loop %.0f ms);", PersistOutcomeNames[outcome], unchanged + changed, unchanged, ms(counts.outcomeNanoseconds[outcome].load(std::memory_order_relaxed)));
+        outcomes += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[persist-tables] what the persistent path did with each entry of these builds:%s\n", outcomes.c_str());
+    std::string deltas;
+    for (std::size_t bucket = 0; bucket < PersistDeltaBuckets; ++bucket) {
+        if (count(counts.deltaBuilds[bucket]) == 0) continue;
+        char text[256];
+        std::snprintf(text, sizeof(text), " %s: %llu builds (%llu changed entries, %.0f ms);", PersistDeltaNames[bucket], count(counts.deltaBuilds[bucket]), count(counts.deltaEntries[bucket]), ms(counts.deltaNanoseconds[bucket].load(std::memory_order_relaxed)));
+        deltas += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[persist-tables] builds by how many entries changed against the last build at the same address:%s\n", deltas.c_str());
+    std::string window;
+    std::string examples;
+    {
+        auto& store = PersistTables();
+        std::lock_guard lock(store.mutex);
+        for (auto& address : store.addresses) {
+            if (address.windowBuilds == 0) continue;
+            char text[128];
+            std::snprintf(text, sizeof(text), " 0x%llx (%llu bytes, key %016llx) %llu builds;", static_cast<unsigned long long>(address.base), static_cast<unsigned long long>(address.bytes), static_cast<unsigned long long>(address.key), static_cast<unsigned long long>(address.windowBuilds));
+            window += text;
+            address.windowBuilds = 0;
+        }
+        for (const auto& line : store.examples) examples += " " + line + ";";
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[persist-tables] builds since the last report by table address:%s\n", window.empty() ? " none" : window.c_str());
+    std::string spans;
+    std::string ranges;
+    std::string keys;
+    for (std::size_t gap = 0; gap < PersistGapCount; ++gap) {
+        spans += std::string(" ") + PersistGapNames[gap] + " " + std::to_string(count(counts.tableSpans[gap])) + " (" + std::to_string(count(counts.tableSpanBytes[gap])) + " bytes);";
+        ranges += std::string(" ") + PersistGapNames[gap] + " " + std::to_string(count(counts.textureRanges[gap])) + " (" + std::to_string(count(counts.textureBytes[gap]) >> 20u) + " MiB);";
+        keys += std::string(" ") + PersistGapNames[gap] + " " + std::to_string(count(counts.dccRanges[gap])) + ";";
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[persist-tables] coverage by the write tracker's spans: table spans:%s texture ranges, one per distinct T#:%s DCC key ranges:%s storage-image views (GPU-written) %llu, undecodable %llu; outside the spans, first %zu:%s\n", spans.c_str(), ranges.c_str(), keys.c_str(), count(counts.storageViews), count(counts.undecodable), PersistExampleLimit, examples.empty() ? " none" : examples.c_str());
+}
+
+constexpr std::uint32_t PersistentDefaultEntries = 1024;
+constexpr std::uint64_t PersistentDefaultMib = 256;
+constexpr std::size_t PersistentBumpLimit = 65536;
+constexpr std::uint64_t PersistentVerifyRotation = 16;
+constexpr std::size_t PersistentStoreLimit = 64;
+constexpr std::uint64_t PersistentReportedMismatches = 24;
+constexpr std::uint64_t PersistentRecordOverhead = 128;
+constexpr std::size_t PersistentAddedLimit = 65536;
+
+std::atomic<std::uint32_t> persistentMinimumOverride{0};
+std::atomic<std::uint64_t> persistentVerifyRotation{PersistentVerifyRotation};
+
+std::uint32_t PersistentMinimumEntries() {
+    if (const auto forced = persistentMinimumOverride.load(std::memory_order_relaxed); forced != 0) return forced;
+    static const std::uint32_t entries = [] {
+        const char* text = std::getenv("APS5_PERSIST_TABLE_MIN_ENTRIES");
+        const auto value = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+        return value >= 1 && value <= std::numeric_limits<std::uint32_t>::max() ? static_cast<std::uint32_t>(value) : PersistentDefaultEntries;
+    }();
+    return entries;
+}
+
+std::uint64_t PersistentByteCap() {
+    static const std::uint64_t bytes = [] {
+        const char* text = std::getenv("APS5_PERSIST_TABLE_MIB");
+        const auto value = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+        return (value >= 1 && value <= (std::uint64_t{1} << 20u) ? value : PersistentDefaultMib) << 20u;
+    }();
+    return bytes;
+}
+
+bool PersistentBroken(const char* part) {
+    static const std::string broken = [] {
+        const char* text = std::getenv("APS5_PERSIST_TABLES_BREAK");
+        return std::string(text != nullptr ? text : "");
+    }();
+    return !broken.empty() && (broken.find(part) != std::string::npos || broken.find("all") != std::string::npos);
+}
+
+enum class PersistentKind : std::uint8_t { Stamped, Compared, View };
+using PersistentMiss = PersistentTableMiss;
+constexpr std::size_t PersistentMissCount = static_cast<std::size_t>(PersistentMiss::Count);
+enum class PersistentPhase : std::size_t { Layout, Sweep, Plan, Checks, Loop, Publish, Count };
+constexpr std::size_t PersistentPhaseCount = static_cast<std::size_t>(PersistentPhase::Count);
+constexpr std::array<const char*, PersistentPhaseCount> PersistentPhaseNames{"layout", "sweep", "plan", "cache and pending checks", "element loop", "publish"};
+constexpr std::array<const char*, PersistentMissCount> PersistentMissNames{"no record", "named by a write event", "texture ended", "cache entry gone", "proof refused", "pending write landed", "verify sample"};
+
+struct PersistentCounters {
+    std::atomic<std::uint64_t> builds{0};
+    std::atomic<std::uint64_t> entries{0};
+    std::array<std::atomic<std::uint64_t>, 3> served{};
+    std::array<std::atomic<std::uint64_t>, PersistentMissCount> resolved{};
+    std::atomic<std::uint64_t> unrecorded{0};
+    std::atomic<std::uint64_t> recordsMade{0};
+    std::atomic<std::uint64_t> recordsRefused{0};
+    std::atomic<std::uint64_t> sharedRefused{0};
+    std::atomic<std::uint64_t> unstableViews{0};
+    std::atomic<std::uint64_t> offKeyViews{0};
+    std::atomic<std::uint64_t> layoutHits{0};
+    std::atomic<std::uint64_t> layoutMisses{0};
+    std::atomic<std::uint64_t> layoutEvicted{0};
+    std::atomic<std::uint64_t> layoutVerified{0};
+    std::atomic<std::uint64_t> layoutMismatched{0};
+    std::atomic<std::uint64_t> indexUsed{0};
+    std::atomic<std::uint64_t> indexRebuilt{0};
+    std::atomic<std::uint64_t> indexAvoided{0};
+    std::atomic<std::uint64_t> indexMismatched{0};
+    std::atomic<std::uint64_t> named{0};
+    std::atomic<std::uint64_t> overflows{0};
+    std::atomic<std::uint64_t> sweeps{0};
+    std::atomic<std::uint64_t> addedSweeps{0};
+    std::atomic<std::uint64_t> sweepFailures{0};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> mismatched{0};
+    std::atomic<std::uint64_t> mismatchedDuring{0};
+    std::atomic<std::uint64_t> evicted{0};
+    std::atomic<std::uint64_t> storesDropped{0};
+    std::atomic<std::uint64_t> records{0};
+    std::atomic<std::uint64_t> bytes{0};
+    std::atomic<std::uint64_t> nanoseconds{0};
+    std::array<std::atomic<std::uint64_t>, PersistentPhaseCount> phaseNanoseconds{};
+};
+
+PersistentCounters& PersistentCounts() {
+    static PersistentCounters counters;
+    return counters;
+}
+
+struct PersistentKey {
+    VkDevice device = VK_NULL_HANDLE;
+    std::array<std::uint32_t, 8> words{};
+    ShaderRecompiler::DescriptorImageShape shape{};
+    bool depthCompare = false;
+    bool operator==(const PersistentKey&) const = default;
+};
+
+struct PersistentKeyHash {
+    std::size_t operator()(const PersistentKey& key) const {
+        const auto words = hashWords(14695981039346656037ull, key.words.data(), key.words.size());
+        return static_cast<std::size_t>(PersistMix(words ^ PersistMix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(key.device)) ^ (static_cast<std::uint64_t>(key.shape) << 1u) ^ (key.depthCompare ? 1u : 0u))));
+    }
+};
+
+struct PersistentRecord {
+    ReusedTableElement element;
+    PersistentKind kind = PersistentKind::Stamped;
+    std::array<std::uint32_t, 8> sampledWords{};
+    std::uint64_t generation = 0;
+    std::uint64_t bumped = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t claimSerial = 0;
+    std::uint64_t releasedSerial = 0;
+    std::uint64_t imports = 0;
+    std::uint64_t depthSerial = 0;
+    std::uint64_t storageCreated = 0;
+    std::uint64_t cacheErasures = std::numeric_limits<std::uint64_t>::max();
+    std::list<CachedTexture>::iterator cached{};
+    std::uint64_t boundSamplers = 0;
+    bool bindKnown = false;
+    std::string boundMessage;
+    std::vector<std::uint64_t> blocks;
+    std::uint64_t lastUse = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t published = 0;
+    std::array<TableState, 4> viewStates{};
+    std::uint8_t viewNext = 0;
+    bool viewByKey = true;
+};
+
+struct PersistentStore {
+    std::mutex mutex;
+    std::uint64_t serial = 0;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    std::uint64_t lastUse = 0;
+    std::shared_ptr<GuestMemory::WriteSubscription> content;
+    std::uint64_t processed = 0;
+    std::uint64_t everything = 0;
+    std::uint64_t uses = 0;
+    std::uint64_t publishes = 0;
+    std::vector<std::pair<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>>> added;
+    std::uint64_t addedFloor = 1;
+    std::unordered_map<PersistentKey, PersistentRecord, PersistentKeyHash> records;
+    std::unordered_map<std::uint64_t, std::vector<PersistentRecord*>> byBlock;
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint64_t, std::uint32_t>>> viewSizes;
+    std::unordered_set<PersistentKey, PersistentKeyHash> unstableViews;
+    std::uint64_t erasures = 0;
+    std::uint64_t insertions = 0;
+    struct IndexedRecord {
+        PersistentRecord* record = nullptr;
+        bool known = false;
+    };
+    struct ElementIndex {
+        std::shared_ptr<const void> layout;
+        std::uint64_t erasures = 0;
+        std::uint64_t insertions = 0;
+        std::vector<IndexedRecord> records;
+    };
+    ElementIndex index;
+};
+
+struct PersistentStores {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<PersistentStore>> stores;
+    std::uint64_t uses = 0;
+    std::uint64_t serials = 0;
+};
+
+PersistentStores& PersistentTableStores() {
+    static auto* stores = new PersistentStores;
+    return *stores;
+}
+
+std::uint64_t PersistentRecordBytes(const PersistentRecord& record) {
+    return sizeof(PersistentKey) + sizeof(PersistentRecord) + PersistentRecordOverhead + record.element.message.capacity() + record.boundMessage.capacity() + record.blocks.capacity() * (sizeof(std::uint64_t) + sizeof(PersistentRecord*));
+}
+
+void NotePersistentViewSize(PersistentStore& store, const PersistentRecord& record, bool added) {
+    const auto base = record.element.resource.baseAddress;
+    const auto size = record.element.guestBytes;
+    auto& sizes = store.viewSizes[base];
+    auto found = std::find_if(sizes.begin(), sizes.end(), [&](const std::pair<std::uint64_t, std::uint32_t>& entry) { return entry.first == size; });
+    if (added) {
+        if (found == sizes.end()) sizes.emplace_back(size, 1u);
+        else ++found->second;
+        return;
+    }
+    if (found != sizes.end() && --found->second == 0u) sizes.erase(found);
+    if (sizes.empty()) store.viewSizes.erase(base);
+}
+
+bool PersistentViewSizeUnique(const PersistentStore& store, std::uint64_t base) {
+    const auto found = store.viewSizes.find(base);
+    return found != store.viewSizes.end() && found->second.size() == 1u;
+}
+
+void UnindexPersistentRecord(PersistentStore& store, PersistentRecord& record) {
+    if (record.kind == PersistentKind::View) NotePersistentViewSize(store, record, false);
+    for (const auto block : record.blocks) {
+        const auto found = store.byBlock.find(block);
+        if (found == store.byBlock.end()) continue;
+        auto& listed = found->second;
+        listed.erase(std::remove(listed.begin(), listed.end(), &record), listed.end());
+        if (listed.empty()) store.byBlock.erase(found);
+    }
+    record.blocks.clear();
+}
+
+void ForgetPersistentStore(PersistentStore& store) {
+    std::lock_guard lock(store.mutex);
+    auto& counts = PersistentCounts();
+    std::uint64_t bytes = 0;
+    for (const auto& [key, record] : store.records) bytes += record.bytes;
+    counts.records.fetch_sub(store.records.size(), std::memory_order_relaxed);
+    counts.bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    store.records.clear();
+    ++store.erasures;
+    store.index = {};
+    store.byBlock.clear();
+    store.viewSizes.clear();
+    store.unstableViews.clear();
+}
+
+std::shared_ptr<PersistentStore> PersistentStoreFor(std::span<const std::uint32_t> map) {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    if (map.size() < Abi::HeaderWords) return nullptr;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    const auto tables = map[Abi::HeaderTableCount];
+    for (std::uint32_t index = 0; index < tables; ++index) {
+        const auto header = Abi::TableHeader(index);
+        if (static_cast<std::size_t>(header) + Abi::TableWords > map.size()) break;
+        const auto tableBase = static_cast<std::uint64_t>(map[header + Abi::TableBaseLow]) | (static_cast<std::uint64_t>(map[header + Abi::TableBaseHigh]) << 32u);
+        const auto tableSize = static_cast<std::uint64_t>(map[header + Abi::TableSizeLow]) | (static_cast<std::uint64_t>(map[header + Abi::TableSizeHigh]) << 32u);
+        if (tableBase == 0 || tableSize == 0) continue;
+        if (tableSize > size || (tableSize == size && tableBase < base)) {
+            base = tableBase;
+            size = tableSize;
+        }
+    }
+    if (size == 0) return nullptr;
+    auto& stores = PersistentTableStores();
+    std::shared_ptr<PersistentStore> dropped;
+    std::lock_guard lock(stores.mutex);
+    ++stores.uses;
+    for (const auto& store : stores.stores) {
+        if (store->base != base || store->size != size) continue;
+        store->lastUse = stores.uses;
+        return store;
+    }
+    if (stores.stores.size() >= PersistentStoreLimit) {
+        const auto oldest = std::min_element(stores.stores.begin(), stores.stores.end(), [](const auto& left, const auto& right) { return left->lastUse < right->lastUse; });
+        dropped = std::move(*oldest);
+        stores.stores.erase(oldest);
+        PersistentCounts().storesDropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto store = std::make_shared<PersistentStore>();
+    store->serial = ++stores.serials;
+    store->base = base;
+    store->size = size;
+    store->lastUse = stores.uses;
+    store->content = GuestMemory::SubscribeWrites({}, PersistentBumpLimit);
+    store->processed = GuestMemory::SubscriptionGeneration(*store->content);
+    stores.stores.push_back(store);
+    if (dropped != nullptr) ForgetPersistentStore(*dropped);
+    return store;
+}
+
+struct PersistentSweep {
+    std::uint64_t store = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t publishes = 0;
+};
+
+std::vector<PersistentSweep>& PersistentSweeps() {
+    thread_local std::vector<PersistentSweep>* sweptSlot = nullptr;
+    return ShaderRecompiler::ThreadOwned(sweptSlot);
+}
+
+const PersistentSweep* PersistentSweptIn(const PersistentStore& store, std::uint64_t epoch) {
+    const auto& swept = PersistentSweeps();
+    const auto found = std::find_if(swept.begin(), swept.end(), [&](const PersistentSweep& entry) { return entry.store == store.serial && entry.epoch == epoch; });
+    return found == swept.end() ? nullptr : &*found;
+}
+
+void NotePersistentSwept(const PersistentStore& store, std::uint64_t epoch, std::uint64_t publishes) {
+    auto& swept = PersistentSweeps();
+    for (auto& entry : swept) {
+        if (entry.store != store.serial) continue;
+        entry.epoch = epoch;
+        entry.publishes = publishes;
+        return;
+    }
+    if (swept.size() >= PersistentStoreLimit) swept.erase(swept.begin());
+    swept.push_back({store.serial, epoch, publishes});
+}
+
+void ProcessPersistentBumps(PersistentStore& store) {
+    auto& counts = PersistentCounts();
+    const auto now = GuestMemory::SubscriptionGeneration(*store.content);
+    if (now == store.processed) return;
+    thread_local std::vector<std::uint64_t>* blocksSlot = nullptr;
+    thread_local std::vector<std::uint64_t>* lookupsSlot = nullptr;
+    auto& blocks = ShaderRecompiler::ThreadOwned(blocksSlot);
+    auto& lookups = ShaderRecompiler::ThreadOwned(lookupsSlot);
+    if (!GuestMemory::SubscriptionBumpsSince(*store.content, store.processed, blocks, lookups)) {
+        store.everything = GuestMemory::ClearSubscriptionBumps(*store.content);
+        store.processed = store.everything;
+        counts.overflows.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto after = GuestMemory::SubscriptionGeneration(*store.content);
+    std::uint64_t named = 0;
+    if (!PersistentBroken("events")) {
+        for (const auto* list : {&blocks, &lookups}) {
+            for (const auto block : *list) {
+                const auto found = store.byBlock.find(block);
+                if (found == store.byBlock.end()) continue;
+                for (auto* record : found->second) {
+                    record->bumped = after;
+                    ++named;
+                }
+            }
+        }
+    }
+    GuestMemory::TrimSubscriptionBumps(*store.content, now);
+    store.processed = now;
+    if (named != 0) counts.named.fetch_add(named, std::memory_order_relaxed);
+}
+
+bool PersistentRecordCurrent(const PersistentStore& store, const PersistentRecord& record) {
+    if (PersistentBroken("events")) return true;
+    return record.bumped <= record.generation && store.everything <= record.generation;
+}
+
+void TrimPersistentStore(PersistentStore& store) {
+    auto& counts = PersistentCounts();
+    const auto cap = PersistentByteCap();
+    if (counts.bytes.load(std::memory_order_relaxed) <= cap || store.records.empty()) return;
+    std::vector<std::pair<std::uint64_t, const PersistentKey*>> ages;
+    ages.reserve(store.records.size());
+    for (const auto& [key, record] : store.records) ages.emplace_back(record.lastUse, &key);
+    const auto drop = std::max<std::size_t>(1, ages.size() / 4u);
+    std::partial_sort(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(drop), ages.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    std::vector<PersistentKey> doomed;
+    doomed.reserve(drop);
+    for (std::size_t at = 0; at < drop; ++at) doomed.push_back(*ages[at].second);
+    std::uint64_t bytes = 0;
+    for (const auto& key : doomed) {
+        const auto found = store.records.find(key);
+        if (found == store.records.end()) continue;
+        UnindexPersistentRecord(store, found->second);
+        bytes += found->second.bytes;
+        store.records.erase(found);
+        ++store.erasures;
+    }
+    counts.evicted.fetch_add(doomed.size(), std::memory_order_relaxed);
+    counts.records.fetch_sub(doomed.size(), std::memory_order_relaxed);
+    counts.bytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+void reportPersistentTables() {
+    auto& counts = PersistentCounts();
+    const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    if (count(counts.builds) == 0) return;
+    std::string missed;
+    for (std::size_t why = 0; why < PersistentMissCount; ++why) missed += std::string(" ") + PersistentMissNames[why] + " " + std::to_string(count(counts.resolved[why])) + ";";
+    std::string phases;
+    for (std::size_t phase = 0; phase < PersistentPhaseCount; ++phase) phases += std::string(" ") + PersistentPhaseNames[phase] + " " + std::to_string(count(counts.phaseNanoseconds[phase]) / 1000000u) + " ms;";
+    AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] tables of %u or more entries, since the start: %llu builds, %llu entries; served from records: stamped %llu, compared %llu, views %llu; resolved:%s not recordable %llu; records made %llu (refused at publish %llu, of them over shared pages %llu; views that left their view %llu, views over an image the lookup would not choose by key %llu), held %llu (%llu MiB of %llu), evicted %llu, stores dropped %llu; write events naming records %llu, overflows %llu; sweeps %llu, of new ranges only %llu (failed spans %llu); verify: %llu checked, %llu mismatched (%llu of them with the newest write stamp made during the build); layout memo: %llu hits, %llu misses, %llu evicted, %llu verified, %llu mismatched; record index: %llu builds used it (%llu finds avoided), %llu rebuilt, %llu mismatched; time %.0f ms, by phase:%s\n", PersistentMinimumEntries(), count(counts.builds), count(counts.entries), count(counts.served[0]), count(counts.served[1]), count(counts.served[2]), missed.c_str(), count(counts.unrecorded), count(counts.recordsMade), count(counts.recordsRefused), count(counts.sharedRefused), count(counts.unstableViews), count(counts.offKeyViews), count(counts.records), count(counts.bytes) >> 20u, static_cast<unsigned long long>(PersistentByteCap() >> 20u), count(counts.evicted), count(counts.storesDropped), count(counts.named), count(counts.overflows), count(counts.sweeps), count(counts.addedSweeps), count(counts.sweepFailures), count(counts.verified), count(counts.mismatched), count(counts.mismatchedDuring), count(counts.layoutHits), count(counts.layoutMisses), count(counts.layoutEvicted), count(counts.layoutVerified), count(counts.layoutMismatched), count(counts.indexUsed), count(counts.indexAvoided), count(counts.indexRebuilt), count(counts.indexMismatched), static_cast<double>(counts.nanoseconds.load(std::memory_order_relaxed)) / 1e6, phases.c_str());
+}
+
 struct TableAccount {
     TableAccount(bool profiled, std::uint32_t entries, std::uint32_t tableSet, std::uint32_t tableStage) : enabled(profiled), elements(entries), set(tableSet), stage(tableStage) {
         if (enabled) start = std::chrono::steady_clock::now();
@@ -4026,6 +4845,7 @@ struct TableAccount {
     TableAccount& operator=(const TableAccount&) = delete;
     ~TableAccount() {
         if (enabled) finish();
+        if (probe != nullptr) probe->Finish(ms);
     }
 
     void finish() {
@@ -4057,6 +4877,7 @@ struct TableAccount {
     TableOutcome outcome = TableOutcome::Reused;
     std::array<double, TablePhaseCount> ms{};
     std::chrono::steady_clock::time_point start{};
+    PersistTableProbe* probe = nullptr;
 };
 
 class TableClock {
@@ -8278,13 +9099,16 @@ void noteVariantSurface(std::uint64_t address, std::size_t members, const GuestT
     std::fprintf(stderr, "[textures] surface 0x%llx has %zu dynamic-resolution variants in one image table; they share the %ux%u texture (chosen by %s)\n", static_cast<unsigned long long>(address), members, chosen.width, chosen.height, rule);
 }
 
-std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, bool* mixedExtents) {
-    struct Member {
-        std::uint32_t element;
-        GuestTextureResource resource;
-    };
+struct VariantMember {
+    std::uint32_t element;
+    GuestTextureResource resource;
+};
+
+using VariantFamilies = std::vector<std::vector<VariantMember>>;
+
+VariantFamilies groupVariantFamilies(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
     using FamilyKey = std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
-    std::map<FamilyKey, std::vector<Member>> families;
+    std::map<FamilyKey, std::vector<VariantMember>> families;
     for (std::uint32_t element = 0; element < binding.count && elementBase + element < capacity; ++element) {
         if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
@@ -8295,14 +9119,23 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
         const FamilyKey key{resource.baseAddress, resource.pipeBankXor, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.mipCount, resource.baseLevel, resource.lastLevel, resource.depthOrLastArray, resource.baseArray};
         families[key].push_back({element, resource});
     }
-    std::vector<std::uint32_t> representatives;
-    for (const auto& [key, members] : families) {
+    VariantFamilies mixed;
+    for (auto& entry : families) {
+        auto& members = entry.second;
         const auto& first = members.front().resource;
-        const auto otherExtent = [&](const Member& member) { return member.resource.width != first.width || member.resource.height != first.height; };
+        const auto otherExtent = [&](const VariantMember& member) { return member.resource.width != first.width || member.resource.height != first.height; };
         if (std::none_of(members.begin(), members.end(), otherExtent)) continue;
-        if (mixedExtents) *mixedExtents = true;
+        mixed.push_back(std::move(members));
+    }
+    return mixed;
+}
+
+std::vector<std::uint32_t> chooseVariantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const VariantFamilies& families) {
+    std::vector<std::uint32_t> representatives;
+    for (const auto& members : families) {
+        const auto& first = members.front().resource;
         const auto withExtent = [&](std::uint32_t width, std::uint32_t height) {
-            return std::find_if(members.begin(), members.end(), [&](const Member& member) { return member.resource.width == width && member.resource.height == height; });
+            return std::find_if(members.begin(), members.end(), [&](const VariantMember& member) { return member.resource.width == width && member.resource.height == height; });
         };
         auto chosen = members.end();
         const char* rule = "newest write";
@@ -8337,6 +9170,12 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
         noteVariantSurface(first.baseAddress, members.size(), chosen->resource, rule);
     }
     return representatives;
+}
+
+std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, bool* mixedExtents) {
+    const auto families = groupVariantFamilies(binding, elementBase, capacity);
+    if (mixedExtents != nullptr && !families.empty()) *mixedExtents = true;
+    return chooseVariantRepresentatives(device, binding, families);
 }
 
 std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
@@ -8389,20 +9228,139 @@ bool sameLayout(const ImageTableLayout& entry, const ShaderRecompiler::Descripto
            entry.written == binding.imageWritten && entry.depthCompare == binding.imageDepthCompare;
 }
 
+struct SharedLayout {
+    ImageTableLayout layout;
+    VariantFamilies families;
+    std::uint64_t fingerprint = 0;
+    std::size_t bytes = 0;
+};
+
+constexpr std::size_t SharedLayoutEntries = 96;
+constexpr std::size_t SharedLayoutBytes = std::size_t{160} << 20u;
+
+std::uint64_t layoutFingerprint(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t visible, bool gcn) {
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    const auto mix = [](std::uint64_t state, std::uint64_t value) {
+        state = (state ^ value) * multiplier;
+        return state ^ (state >> 29u);
+    };
+    std::array<std::uint64_t, 4> lanes{visible, binding.count, gcn ? 1ull : 0ull, binding.guestDescriptor.size()};
+    const auto* words = binding.guestDescriptor.data();
+    const auto count = binding.guestDescriptor.size();
+    std::size_t index = 0;
+    for (; index + 8u <= count; index += 8u) {
+        for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = mix(lanes[lane], static_cast<std::uint64_t>(words[index + lane * 2u]) | (static_cast<std::uint64_t>(words[index + lane * 2u + 1u]) << 32u));
+    }
+    for (; index < count; ++index) lanes[0] = mix(lanes[0], words[index]);
+    std::uint64_t result = 0;
+    for (const auto lane : lanes) result = mix(result, lane);
+    return result;
+}
+
+class SharedLayoutStore {
+public:
+    std::shared_ptr<const SharedLayout> Find(std::uint64_t fingerprint, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t visible, bool gcn) {
+        std::vector<std::shared_ptr<const SharedLayout>> candidates;
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& entry : entries) {
+                if (entry->fingerprint == fingerprint) candidates.push_back(entry);
+            }
+        }
+        for (auto& candidate : candidates) {
+            if (!sameLayout(candidate->layout, binding, visible, gcn)) continue;
+            std::lock_guard lock(mutex);
+            const auto found = std::find(entries.begin(), entries.end(), candidate);
+            if (found != entries.end()) entries.splice(entries.begin(), entries, found);
+            return std::move(candidate);
+        }
+        return nullptr;
+    }
+
+    void Insert(std::shared_ptr<const SharedLayout> entry) {
+        std::vector<std::shared_ptr<const SharedLayout>> evicted;
+        {
+            std::lock_guard lock(mutex);
+            held += entry->bytes;
+            entries.push_front(std::move(entry));
+            while (entries.size() > 1u && (entries.size() > SharedLayoutEntries || held > SharedLayoutBytes)) {
+                held -= entries.back()->bytes;
+                evicted.push_back(std::move(entries.back()));
+                entries.pop_back();
+            }
+        }
+        if (!evicted.empty()) PersistentCounts().layoutEvicted.fetch_add(evicted.size(), std::memory_order_relaxed);
+    }
+
+private:
+    std::mutex mutex;
+    std::list<std::shared_ptr<const SharedLayout>> entries;
+    std::size_t held = 0;
+};
+
+SharedLayoutStore& sharedLayouts() {
+    static SharedLayoutStore store;
+    return store;
+}
+
+std::shared_ptr<const SharedLayout> sharedLargeLayout(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t base, std::uint64_t capacity) {
+    auto& counts = PersistentCounts();
+    const auto visible = std::min<std::uint64_t>(binding.count, base < capacity ? capacity - base : 0);
+    const bool gcn = ShaderRecompiler::GcnGuestShaders();
+    const auto fingerprint = layoutFingerprint(binding, visible, gcn);
+    auto found = sharedLayouts().Find(fingerprint, binding, visible, gcn);
+    if (found != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::VerifyPersistTables)) {
+        counts.layoutHits.fetch_add(1, std::memory_order_relaxed);
+        return found;
+    }
+    auto entry = std::make_shared<SharedLayout>();
+    entry->families = groupVariantFamilies(binding, base, capacity);
+    entry->layout = {binding.count, visible, gcn, binding.guestDescriptor, binding.imageShapes, binding.imageWritten, binding.imageDepthCompare, !entry->families.empty(), arrayPartners(binding, base, capacity)};
+    if (found != nullptr) {
+        counts.layoutHits.fetch_add(1, std::memory_order_relaxed);
+        counts.layoutVerified.fetch_add(1, std::memory_order_relaxed);
+        const auto sameMember = [](const VariantMember& left, const VariantMember& right) {
+            return left.element == right.element && left.resource.baseAddress == right.resource.baseAddress && left.resource.width == right.resource.width && left.resource.height == right.resource.height;
+        };
+        const auto sameFamily = [&](const std::vector<VariantMember>& left, const std::vector<VariantMember>& right) {
+            return std::equal(left.begin(), left.end(), right.begin(), right.end(), sameMember);
+        };
+        if (found->layout.mixedExtents == entry->layout.mixedExtents && found->layout.partners == entry->layout.partners && std::equal(found->families.begin(), found->families.end(), entry->families.begin(), entry->families.end(), sameFamily)) return found;
+        counts.layoutMismatched.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        counts.layoutMisses.fetch_add(1, std::memory_order_relaxed);
+    }
+    entry->fingerprint = fingerprint;
+    entry->bytes = sizeof(SharedLayout) + binding.guestDescriptor.size() * sizeof(std::uint32_t) + binding.imageShapes.size() * sizeof(binding.imageShapes[0]) + static_cast<std::size_t>(binding.count) / 4u + entry->layout.partners.size() * sizeof(std::uint32_t);
+    for (const auto& members : entry->families) entry->bytes += members.size() * sizeof(VariantMember);
+    sharedLayouts().Insert(entry);
+    return entry;
+}
+
 void resolveTableLayout(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding,
                         std::uint64_t base, std::uint64_t capacity,
-                        std::vector<std::uint32_t>& representatives, std::vector<std::uint32_t>& partners) {
+                        std::vector<std::uint32_t>& representatives, std::vector<std::uint32_t>& partners, bool keepLarge = false, std::shared_ptr<const void>* identity = nullptr) {
     if (binding.count <= 1) return;
     constexpr std::size_t maxElements = 16384;
-    if (binding.count > maxElements || binding.guestDescriptor.size() > 8 * maxElements ||
+    const bool large = binding.count > maxElements || binding.guestDescriptor.size() > 8 * maxElements ||
         binding.imageShapes.size() > maxElements || binding.imageWritten.size() > maxElements ||
-        binding.imageDepthCompare.size() > maxElements) {
+        binding.imageDepthCompare.size() > maxElements;
+    if (large && !keepLarge) {
         representatives = variantRepresentatives(device, binding, base, capacity);
         partners = arrayPartners(binding, base, capacity);
         return;
     }
+    if (large && !RuntimeSwitches::Set(RuntimeSwitch::NoSharedLayoutMemo)) {
+        const auto layout = sharedLargeLayout(binding, base, capacity);
+        representatives = layout->families.empty() ? std::vector<std::uint32_t>{} : chooseVariantRepresentatives(device, binding, layout->families);
+        partners = layout->layout.partners;
+        if (identity != nullptr) *identity = layout;
+        return;
+    }
     struct LayoutTag {};
-    auto& entries = HostThreadLocal<std::list<ImageTableLayout>, LayoutTag>();
+    struct LargeLayoutTag {};
+    auto& entries = large ? HostThreadLocal<std::list<ImageTableLayout>, LargeLayoutTag>() : HostThreadLocal<std::list<ImageTableLayout>, LayoutTag>();
+    const std::size_t limit = large ? 4u : 8u;
     const auto visible = std::min<std::uint64_t>(binding.count, base < capacity ? capacity - base : 0);
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
@@ -8418,7 +9376,7 @@ void resolveTableLayout(VkDevice device, const ShaderRecompiler::DescriptorBindi
     bool mixedExtents = false;
     representatives = variantRepresentatives(device, binding, base, capacity, &mixedExtents);
     partners = arrayPartners(binding, base, capacity);
-    if (entries.size() == 8) entries.pop_back();
+    if (entries.size() >= limit) entries.pop_back();
     entries.push_front({binding.count, visible, gcn, binding.guestDescriptor, binding.imageShapes,
                         binding.imageWritten, binding.imageDepthCompare, mixedExtents, partners});
 }
@@ -8538,6 +9496,56 @@ std::size_t DropSameBaseViews(std::vector<ReusedTableElement>& elements, std::si
         first = last;
     }
     return dropped;
+}
+
+bool ViewRouteEligible(const Context& context, const ReusedTableElement& element) {
+    return SampledFromStorageEligible(context, element.resource, element.guestBytes) || ImportGpuWrittenSampledSurface(context, element.resource, element.guestBytes);
+}
+
+enum class ViewStateRelation : std::uint8_t { Same, EpochMoved, DepthMoved, Other };
+
+ViewStateRelation RelateViewState(const PersistentRecord& record, const TableState& state) {
+    auto relation = ViewStateRelation::Other;
+    for (const auto& known : record.viewStates) {
+        if (known.epoch == 0) continue;
+        if (known == state) return ViewStateRelation::Same;
+        if (known.unwatched != state.unwatched || known.allocations != state.allocations) continue;
+        if (known.depthSurfaces == state.depthSurfaces) relation = ViewStateRelation::EpochMoved;
+        else if (relation == ViewStateRelation::Other) relation = ViewStateRelation::DepthMoved;
+    }
+    return relation;
+}
+
+bool ViewSourceByKey(const Context& context, const GuestTextureResource& resource, const StorageTexture& source) {
+    if (!StorageFormatAvailable(context, resource.format) || !StorageFormatAvailable(context, source.Descriptor().format)) return false;
+    try {
+        const auto viewed = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
+        return SurfaceKey(context, StorageSurface(context, viewed)) == SurfaceKey(context, source.Descriptor());
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void ReportViewMismatch(const Context& context, const char* path, const ReusedTableElement& kept, const std::shared_ptr<StorageTexture>& image, std::uint64_t versionBefore, const std::shared_ptr<StorageTexture>& pendingBefore, bool depthBefore, const std::shared_ptr<Texture>& viewed, std::uint64_t madeSince, std::uint64_t madeByLookup) {
+    const StorageTexture* viewedSource = viewed != nullptr ? viewed->SharedStorageSource().get() : nullptr;
+    const bool cached = image != nullptr && [&] {
+        auto& cache = StorageTextures();
+        std::lock_guard lock(cache.mutex);
+        return findStorageByImage(cache, image->Device(), image.get()) != cache.entries.end();
+    }();
+    const auto describe = [&](const char* what, const GuestTextureResource& surface) {
+        if (!StorageFormatAvailable(context, surface.format)) {
+            AgcDriver::ProfilePrint_nid_no_patch("[%s] view mismatch surface (%s): base 0x%llx, format %u has no storage format\n", path, what, static_cast<unsigned long long>(surface.baseAddress), surface.format);
+            return;
+        }
+        const auto key = SurfaceKey(context, surface);
+        AgcDriver::ProfilePrint_nid_no_patch("[%s] view mismatch surface (%s): base 0x%llx, %ux%u, format %u, mips %u of %u allocated, layers %u..%u, dimension %d, tile %d; storage key %08x %08x %08x %08x %08x %08x %08x %08x\n", path, what, static_cast<unsigned long long>(surface.baseAddress), surface.width, surface.height, surface.format, surface.mipCount, surface.allocatedMipCount, surface.baseArray, surface.depthOrLastArray, static_cast<int>(surface.dimension), static_cast<int>(surface.tileMode), key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]);
+    };
+    describe("the descriptor", kept.resource);
+    if (StorageFormatAvailable(context, kept.resource.format)) describe("the descriptor as the lookup stores it", StorageSurface(context, kept.resource));
+    if (image != nullptr) describe("the proved source", image->Descriptor());
+    if (viewedSource != nullptr) describe("the lookup's source", viewedSource->Descriptor());
+    AgcDriver::ProfilePrint_nid_no_patch("[%s] view mismatch detail: proved source %p (version %llu, %s in the storage cache), the lookup's source %p (%s), the lookup's texture %s%s%s; a pending image over the surface before the lookup %p (%s); a depth surface at the base before the lookup %s, after %s; %llu storage images were made since the proof, %llu of them by the lookup\n", path, static_cast<const void*>(image.get()), static_cast<unsigned long long>(versionBefore), cached ? "still" : "no longer", static_cast<const void*>(viewedSource), viewedSource == image.get() ? "the same" : "another", viewed != nullptr && viewed->ViewsStorageImage() ? "views a storage image" : "is no storage view", viewed != nullptr && viewed->IsDepthCopy() ? ", a depth copy" : "", viewed != nullptr && viewed->RefreshedPerUse() ? ", made per use" : "", static_cast<const void*>(pendingBefore.get()), pendingBefore == nullptr ? "none" : pendingBefore.get() == image.get() ? "the proved source" : "another image", depthBefore ? "yes" : "no", DepthSurfaceAt(kept.resource.baseAddress) ? "yes" : "no", static_cast<unsigned long long>(madeSince), static_cast<unsigned long long>(madeByLookup));
 }
 
 std::size_t ProveTableViews(const Context& context, ReusedTable& table, std::vector<std::shared_ptr<Texture>>& proved) {
@@ -8699,7 +9707,9 @@ void ShaderResources::resolveImageTables() {
         if (table.images == nullptr) continue;
         auto* item = tableBindings[table.set] != std::numeric_limits<std::size_t>::max() ? &bindings[tableBindings[table.set]] : nullptr;
         const auto& binding = *table.images;
+        PersistTableProbe probe(profiled, binding, table.map, table.elementTextures, textures, table.program);
         TableAccount account(profiled, binding.count, static_cast<std::uint32_t>(table.set), static_cast<std::uint32_t>(table.stage));
+        account.probe = &probe;
         const PrecompareScope precompareScope;
         const auto faults = table.map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults];
         const auto stageSamplers = std::span<const std::shared_ptr<Sampler>>(samplers).subspan(table.firstSampler, table.samplerCount);
@@ -8814,7 +9824,47 @@ void ShaderResources::resolveImageTables() {
             Require(context.imageViewMinLod || EffectiveMinLod(sampled.resource) == 0.0f, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
             return cachedTexture(context, sampled.words, sampled.resource, sampled.components, sampled.guestBytes, sampled.depthCompare, multisampleViewType);
         };
-        const auto resolveLive = [&](std::uint32_t element, std::span<const std::uint32_t> words) -> std::string {
+        const bool compareSkip = !RuntimeSwitches::Set(RuntimeSwitch::NoTableCompareSkip) && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && binding.count >= ParallelTableMinimumEntries;
+        const bool viewProof = !RuntimeSwitches::Set(RuntimeSwitch::NoTableViewProof) && binding.count >= viewProofMinimumEntries.load(std::memory_order_relaxed);
+        const bool dccViewProof = viewProof && !RuntimeSwitches::Set(RuntimeSwitch::NoDccViewProof);
+        enum class EntryProof : std::uint8_t { Live, Stamped, Compared, View };
+        struct ProvedEntry {
+            EntryProof proof = EntryProof::Live;
+            bool looked = false;
+            ReusedTableElement element;
+            std::uint64_t stamp = 0;
+            GuestTextureResource resource{};
+            std::array<std::uint32_t, 8> sampledWords{};
+            std::shared_ptr<Texture> texture;
+        };
+        const auto proveLookup = [&](const SampledEntry& sampled, const std::shared_ptr<Texture>& texture, bool firstLayer) {
+            ProvedEntry proved;
+            proved.looked = true;
+            proved.resource = sampled.resource;
+            proved.sampledWords = sampled.words;
+            proved.texture = texture;
+            const auto& log = lookupLog();
+            const auto* looked = log.empty() ? nullptr : &log.back();
+            if (looked == nullptr || texture == nullptr || looked->object != texture.get()) return proved;
+            const auto key = [&] { return MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare); };
+            if (looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
+                proved.proof = EntryProof::Stamped;
+                proved.element = ReusedTableElement{key(), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                proved.stamp = looked->generation;
+            } else if (compareSkip && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
+                proved.proof = EntryProof::Compared;
+                proved.element = ReusedTableElement{key(), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
+                proved.element.compared = true;
+            } else if (viewProof && looked->source != nullptr && (sampled.resource.dccAddress == 0 ? looked->keys == DccKeys::Uncompressed : dccViewProof) && !looked->depth && looked->committed.empty() && sampled.guestBytes != 0 && texture->SharedStorageSource().get() == looked->source && !texture->IsDepthCopy() && !texture->RefreshedPerUse() && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
+                proved.proof = EntryProof::View;
+                proved.element = ReusedTableElement{key(), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
+                proved.element.view = true;
+                proved.element.keys = looked->keys;
+                proved.element.source = texture->SharedStorageSource();
+            }
+            return proved;
+        };
+        const auto resolveEntry = [&](std::uint32_t element, std::span<const std::uint32_t> words, ProvedEntry* proved) -> std::string {
             DecodedEntry decoded;
             try {
                 decoded = decodeEntry(element, words);
@@ -8833,8 +9883,10 @@ void ShaderResources::resolveImageTables() {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
                 return error.what();
             }
+            if (proved != nullptr) *proved = proveLookup(sampled, texture, decoded.firstLayer);
             return bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, decoded.firstLayer);
         };
+        const auto resolveLive = [&](std::uint32_t element, std::span<const std::uint32_t> words) { return resolveEntry(element, words, nullptr); };
         const auto flushTableKeys = [&](const auto& wanted) {
             if (!TableKeyFlushEnabled() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
             const TableClock clock(account, TablePhase::Flush);
@@ -8886,6 +9938,7 @@ void ShaderResources::resolveImageTables() {
                 if (previous != nullptr && element < previous->elements.size() && previous->elements[element].compared) {
                     const auto& entry = previous->elements[element];
                     candidates.push_back({entry.key, entry.resource.baseAddress, entry.guestBytes});
+                    probe.NoteCompared(element, entry.guestBytes);
                     continue;
                 }
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
@@ -8894,15 +9947,693 @@ void ShaderResources::resolveImageTables() {
                     if (!decoded.rejected.empty()) continue;
                     const auto sampled = prepareSampled(element, words, decoded);
                     candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), sampled.resource.baseAddress, sampled.guestBytes});
+                    probe.NoteCompared(element, sampled.guestBytes);
                 } catch (const std::runtime_error&) {
                 }
             }
             PrecompareLookups(candidates);
         };
+        const auto buildPersistent = [&](PersistentStore& store, const TableState& state) {
+            const auto started = std::chrono::steady_clock::now();
+            auto lap = started;
+            std::array<std::uint64_t, PersistentPhaseCount> phaseTimes{};
+            const auto mark = [&](PersistentPhase phase) {
+                const auto now = std::chrono::steady_clock::now();
+                phaseTimes[static_cast<std::size_t>(phase)] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - lap).count());
+                lap = now;
+            };
+            account.outcome = TableOutcome::Persistent;
+            auto& persistent = PersistentCounts();
+            const auto build = persistent.builds.fetch_add(1, std::memory_order_relaxed);
+            persistent.entries.fetch_add(binding.count, std::memory_order_relaxed);
+            const bool verify = RuntimeSwitches::Set(RuntimeSwitch::VerifyPersistTables);
+            std::vector<std::uint32_t> partners;
+            std::shared_ptr<const void> layoutIdentity;
+            resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners, true, &layoutIdentity);
+            const auto& representatives = table.representatives;
+            std::vector<bool> representativeNeeded(representatives.size(), false);
+            for (const auto representative : representatives) {
+                if (representative != NoRepresentative) representativeNeeded[representative] = true;
+            }
+            std::vector<std::uint32_t> order;
+            if (!partners.empty()) {
+                order.reserve(binding.count);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (partners[element] == NoRepresentative) order.push_back(element);
+                }
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (partners[element] != NoRepresentative) order.push_back(element);
+                }
+            }
+            const auto representative = [&](std::uint32_t element) { return !representatives.empty() && representatives[element] != NoRepresentative; };
+            const auto partnered = [&](std::uint32_t element) { return !partners.empty() && partners[element] != NoRepresentative; };
+            const auto outside = [&](std::uint32_t element) { return static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity; };
+            const auto keyOf = [&](std::uint32_t element) {
+                PersistentKey key;
+                key.device = context.device;
+                std::copy_n(binding.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element) * 8, 8, key.words.begin());
+                key.shape = binding.imageShapes.at(element);
+                key.depthCompare = element < binding.imageDepthCompare.size() && binding.imageDepthCompare[element];
+                return key;
+            };
+            const auto samplerHash = hashWords(14695981039346656037ull, samplerKey.data(), samplerKey.size());
+            const auto boundKey = [&](std::uint32_t element) { return PersistMix(samplerHash ^ PersistMix(static_cast<std::uint64_t>(binding.imageSamplers.at(element)) + 1u)); };
+            mark(PersistentPhase::Layout);
+            const bool sweeping = !PersistentBroken("sweep");
+            std::shared_ptr<GuestMemory::WriteSubscription> content;
+            std::uint64_t publishes = 0;
+            bool fullSweep = false;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> fresh;
+            {
+                std::lock_guard lock(store.mutex);
+                content = store.content;
+                publishes = store.publishes;
+                if (sweeping) {
+                    const auto* sweptIn = PersistentSweptIn(store, state.epoch);
+                    if (sweptIn == nullptr || sweptIn->publishes + 1u < store.addedFloor) {
+                        fullSweep = true;
+                    } else if (sweptIn->publishes < publishes) {
+                        for (const auto& [serial, range] : store.added) {
+                            if (serial > sweptIn->publishes) fresh.push_back(range);
+                        }
+                    }
+                }
+            }
+            std::uint64_t swept = sweeping ? publishes : std::numeric_limits<std::uint64_t>::max();
+            const auto nameFailed = [&](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& failed) {
+                if (failed.empty()) return;
+                persistent.sweepFailures.fetch_add(failed.size(), std::memory_order_relaxed);
+                std::lock_guard lock(store.mutex);
+                const auto now = GuestMemory::SubscriptionGeneration(*content);
+                for (const auto& [begin, end] : failed) {
+                    for (auto block = GuestMemory::WriteBlockOf(begin); block <= GuestMemory::WriteBlockOf(end - 1u); ++block) {
+                        const auto found = store.byBlock.find(block);
+                        if (found == store.byBlock.end()) continue;
+                        for (auto* record : found->second) record->bumped = now;
+                    }
+                }
+            };
+            if (fullSweep) {
+                persistent.sweeps.fetch_add(1, std::memory_order_relaxed);
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> failed;
+                static_cast<void>(GuestMemory::SweepSubscriptionSpans(*content, failed));
+                nameFailed(failed);
+                NotePersistentSwept(store, state.epoch, publishes);
+            } else if (!fresh.empty()) {
+                persistent.addedSweeps.fetch_add(1, std::memory_order_relaxed);
+                std::sort(fresh.begin(), fresh.end());
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> failed;
+                for (const auto& [begin, end] : fresh) {
+                    if (end > begin && GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) failed.emplace_back(begin, end);
+                }
+                nameFailed(failed);
+                NotePersistentSwept(store, state.epoch, publishes);
+            }
+            mark(PersistentPhase::Sweep);
+            enum class Plan : std::uint8_t { Resolve, Stamped, Compared, View };
+            struct Planned {
+                Plan plan = Plan::Resolve;
+                PersistentMiss miss = PersistentMiss::New;
+                bool recorded = false;
+                bool verify = false;
+                bool depthChecked = false;
+                bool importsChecked = false;
+                bool viewCreated = false;
+                bool epochMoved = false;
+                bool bindKnown = false;
+                PersistOutcome refusal = PersistOutcome::Other;
+                std::shared_ptr<Texture> texture;
+                TextureKey key{};
+                GuestTextureResource resource{};
+                std::uint64_t guestBytes = 0;
+                bool firstLayer = false;
+                std::uint64_t stamp = 0;
+                std::uint64_t cacheErasures = std::numeric_limits<std::uint64_t>::max();
+                std::list<CachedTexture>::iterator cached{};
+                std::string boundMessage;
+            };
+            std::vector<Planned> planned(binding.count);
+            ReusedTable synth;
+            std::size_t compares = 0;
+            const auto claimSerial = MultisampleClaimSerial();
+            const auto releasedSerial = DepthSurfacesReleased();
+            const auto imports = HostImportSetGeneration();
+            const auto depthSerial = DepthSurfacesSerial();
+            const auto storageCreated = StorageTexture::CreatedCount();
+            const auto buildGeneration = GuestMemory::TrackerGeneration();
+            const auto planGeneration = GuestMemory::SubscriptionGeneration(*content);
+            const bool strictViews = !RuntimeSwitches::Set(RuntimeSwitch::RelaxPersistViews);
+            const auto synthElement = [&](std::uint32_t element) -> ReusedTableElement& {
+                if (synth.elements.empty()) synth.elements.resize(binding.count);
+                return synth.elements[element];
+            };
+            {
+                std::lock_guard lock(store.mutex);
+                ProcessPersistentBumps(store);
+                const bool viewsAllowed = viewProof;
+                const auto use = ++store.uses;
+                const bool useIndex = layoutIdentity != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoPersistRecordIndex);
+                auto& index = store.index;
+                const bool indexed = useIndex && index.layout == layoutIdentity && index.erasures == store.erasures && index.records.size() == binding.count;
+                const bool settled = indexed && index.insertions == store.insertions;
+                if (useIndex && !indexed) {
+                    index.layout.reset();
+                    index.records.assign(binding.count, {});
+                    persistent.indexRebuilt.fetch_add(1, std::memory_order_relaxed);
+                } else if (indexed) {
+                    persistent.indexUsed.fetch_add(1, std::memory_order_relaxed);
+                }
+                std::uint64_t avoided = 0;
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (outside(element) || representative(element) || partnered(element)) continue;
+                    auto& entry = planned[element];
+                    PersistentRecord* found = nullptr;
+                    if (indexed && index.records[element].known && (settled || index.records[element].record != nullptr)) {
+                        found = index.records[element].record;
+                        ++avoided;
+                        if (verify) {
+                            const auto at = store.records.find(keyOf(element));
+                            if ((at == store.records.end() ? nullptr : &at->second) != found) {
+                                persistent.indexMismatched.fetch_add(1, std::memory_order_relaxed);
+                                found = at == store.records.end() ? nullptr : &at->second;
+                                index.records[element].record = found;
+                            }
+                        }
+                    } else {
+                        const auto at = store.records.find(keyOf(element));
+                        found = at == store.records.end() ? nullptr : &at->second;
+                        if (useIndex) index.records[element] = {found, true};
+                    }
+                    if (found == nullptr) continue;
+                    auto& record = *found;
+                    record.lastUse = use;
+                    entry.recorded = true;
+                    if (record.kind == PersistentKind::Stamped && record.published > swept) {
+                        entry.miss = PersistentMiss::Refused;
+                        entry.refusal = PersistOutcome::Unswept;
+                        continue;
+                    }
+                    auto texture = record.element.texture.lock();
+                    if (texture == nullptr || texture->Released()) {
+                        entry.miss = PersistentMiss::Gone;
+                        continue;
+                    }
+                    const bool serialsHeld = record.claimSerial == claimSerial && record.releasedSerial == releasedSerial;
+                    entry.miss = PersistentMiss::Refused;
+                    if (record.kind == PersistentKind::Stamped) {
+                        if (!PersistentRecordCurrent(store, record)) {
+                            entry.miss = PersistentMiss::Named;
+                            continue;
+                        }
+                        if (record.depthSerial != depthSerial && !PersistentBroken("depth")) {
+                            if (DepthSurfaceOverlaps(context.device, record.element.resource.baseAddress, record.element.guestBytes)) {
+                                entry.miss = PersistentMiss::Named;
+                                continue;
+                            }
+                            entry.depthChecked = true;
+                        }
+                        if (record.imports != imports && !PersistentBroken("imports")) {
+                            if (SampledFromStorageEligible(context, record.element.resource, record.element.guestBytes) || ImportGpuWrittenSampledSurface(context, record.element.resource, record.element.guestBytes)) {
+                                entry.miss = PersistentMiss::Named;
+                                continue;
+                            }
+                            entry.importsChecked = true;
+                        }
+                        entry.plan = Plan::Stamped;
+                        entry.key = record.element.key;
+                        entry.resource = record.element.resource;
+                        entry.guestBytes = record.element.guestBytes;
+                        entry.firstLayer = record.element.firstLayer;
+                        entry.stamp = record.stamp;
+                        entry.cacheErasures = record.cacheErasures;
+                        entry.cached = record.cached;
+                        entry.verify = verify && (element + build) % persistentVerifyRotation.load(std::memory_order_relaxed) == 0;
+                    } else if (record.kind == PersistentKind::Compared) {
+                        if (!compareSkip || !serialsHeld) {
+                            entry.refusal = PersistOutcome::ComparedGate;
+                            continue;
+                        }
+                        entry.plan = Plan::Compared;
+                        synthElement(element) = record.element;
+                        ++compares;
+                    } else {
+                        auto refusal = PersistOutcome::Other;
+                        const auto source = record.element.source.lock();
+                        if (!viewsAllowed || !serialsHeld) {
+                            refusal = PersistOutcome::ViewGate;
+                        } else if (record.imports != imports) {
+                            if (strictViews || !ViewRouteEligible(context, record.element)) refusal = PersistOutcome::ViewImports;
+                            else entry.importsChecked = true;
+                        }
+                        if (refusal == PersistOutcome::Other && record.storageCreated != storageCreated) {
+                            if (strictViews || source == nullptr || !ViewSourceByKey(context, record.element.resource, *source)) refusal = PersistOutcome::ViewCreated;
+                            else entry.viewCreated = true;
+                        }
+                        if (refusal == PersistOutcome::Other) {
+                            const auto relation = RelateViewState(record, state);
+                            if (relation != ViewStateRelation::Same) {
+                                if (strictViews || relation == ViewStateRelation::Other || record.element.resource.dccAddress != 0) refusal = PersistOutcome::ViewState;
+                                else if (relation == ViewStateRelation::DepthMoved && DepthSurfaceOverlaps(context.device, record.element.resource.baseAddress, record.element.guestBytes)) refusal = PersistOutcome::ViewState;
+                                else entry.epochMoved = true;
+                            }
+                        }
+                        if (refusal == PersistOutcome::Other && strictViews && !PersistentViewSizeUnique(store, record.element.resource.baseAddress)) refusal = PersistOutcome::ViewSize;
+                        if (refusal == PersistOutcome::Other && !record.viewByKey) refusal = PersistOutcome::ViewOffKey;
+                        if (refusal == PersistOutcome::Other && !store.unstableViews.empty() && store.unstableViews.contains(keyOf(element))) refusal = PersistOutcome::ViewUnstable;
+                        if (refusal != PersistOutcome::Other) {
+                            entry.refusal = refusal;
+                            continue;
+                        }
+                        if (source == nullptr || (record.element.resource.dccAddress != 0 && source->AnyLayerPending())) {
+                            entry.refusal = PersistOutcome::ViewSource;
+                            continue;
+                        }
+                        entry.plan = Plan::View;
+                        synthElement(element) = record.element;
+                        ++synth.views;
+                    }
+                    entry.texture = std::move(texture);
+                    entry.bindKnown = record.bindKnown && record.boundSamplers == boundKey(element);
+                    if (entry.bindKnown) entry.boundMessage = record.boundMessage;
+                }
+                if (useIndex) {
+                    index.layout = layoutIdentity;
+                    index.erasures = store.erasures;
+                    index.insertions = store.insertions;
+                    persistent.indexAvoided.fetch_add(avoided, std::memory_order_relaxed);
+                }
+            }
+            mark(PersistentPhase::Plan);
+            const auto demote = [&](std::uint32_t element, PersistentMiss why, PersistOutcome refusal = PersistOutcome::Other) {
+                auto& entry = planned[element];
+                entry.refusal = refusal;
+                if (!strictViews) entry.texture.reset();
+                if (entry.plan == Plan::View || entry.plan == Plan::Compared) synth.elements[element] = ReusedTableElement{};
+                entry.plan = Plan::Resolve;
+                entry.miss = why;
+                entry.verify = false;
+            };
+            {
+                auto& cache = Textures();
+                std::lock_guard lock(cache.mutex);
+                const bool verifyStamps = RuntimeSwitches::Set(RuntimeSwitch::VerifyWriteStamps);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    auto& entry = planned[element];
+                    if (entry.plan != Plan::Stamped) continue;
+                    const auto it = entry.cacheErasures == cache.erasures ? entry.cached : findTexture(cache, entry.key);
+                    if (it == cache.entries.end() || it->texture != entry.texture) {
+                        demote(element, PersistentMiss::Cache);
+                        continue;
+                    }
+                    touchTexture(cache, it);
+                    entry.cached = it;
+                    entry.cacheErasures = cache.erasures;
+                    if (verifyStamps) VerifyStampProof(*it, entry.resource.baseAddress, entry.stamp, StampTable);
+                }
+            }
+            if (!PersistentBroken("landed") && AnyPendingCpuWrites(context)) {
+                const TableClock clock(account, TablePhase::Prepare);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    const auto& entry = planned[element];
+                    if (entry.plan == Plan::Resolve) continue;
+                    const auto& resource = entry.plan == Plan::Stamped ? entry.resource : synth.elements[element].resource;
+                    const auto bytes = entry.plan == Plan::Stamped ? entry.guestBytes : synth.elements[element].guestBytes;
+                    if (CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(bytes))) demote(element, PersistentMiss::Landed);
+                }
+            }
+            for (auto& entry : planned) {
+                if (entry.plan == Plan::Stamped && entry.verify) entry.plan = Plan::Resolve;
+            }
+            mark(PersistentPhase::Checks);
+            std::vector<std::shared_ptr<Texture>> proved;
+            if (synth.views != 0) {
+                std::size_t nested = 0;
+                if (const auto dropped = DropSameBaseViews(synth.elements, nested); dropped != 0) TableCounts().viewsOverlapping.fetch_add(dropped, std::memory_order_relaxed);
+                if (nested != 0) TableCounts().viewsNested.fetch_add(nested, std::memory_order_relaxed);
+                const TableClock clock(account, TablePhase::Skip);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    const auto& entry = planned[element];
+                    if (entry.plan != Plan::View || !entry.epochMoved || !synth.elements[element].view) continue;
+                    const auto& kept = synth.elements[element];
+                    if (GuestMemory::CollectWrites(kept.resource.baseAddress, static_cast<std::size_t>(kept.guestBytes)) == 0) demote(element, PersistentMiss::Refused, PersistOutcome::ViewCollect);
+                }
+                proved.assign(binding.count, nullptr);
+                ProveTableViews(context, synth, proved);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (planned[element].plan == Plan::View && proved[element] == nullptr) demote(element, PersistentMiss::Refused, PersistOutcome::ViewProofRefused);
+                }
+            }
+            const auto provedEntry = [&](std::uint32_t element) { return element < proved.size() && proved[element] != nullptr; };
+            flushTableKeys([&](std::uint32_t element) { return !representative(element) && planned[element].plan == Plan::Resolve && !provedEntry(element); });
+            precompareElements([&](std::uint32_t element) { return !representative(element) && !partnered(element) && (planned[element].plan == Plan::Resolve || planned[element].plan == Plan::Compared) && !provedEntry(element); }, synth.elements.empty() ? nullptr : &synth);
+            if (compares != 0) {
+                const TableClock clock(account, TablePhase::Skip);
+                if (proved.empty()) proved.assign(binding.count, nullptr);
+                SkipComparedLookups(synth, proved);
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (planned[element].plan == Plan::Compared && proved[element] == nullptr) demote(element, PersistentMiss::Refused, PersistOutcome::ComparedProofRefused);
+                }
+            }
+            if (probe.Active()) {
+                std::vector<std::uint8_t> outcomes(binding.count, static_cast<std::uint8_t>(PersistOutcome::Other));
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    if (outside(element) || representative(element) || partnered(element)) continue;
+                    const auto& entry = planned[element];
+                    auto outcome = PersistOutcome::Other;
+                    if (entry.plan == Plan::Stamped) {
+                        outcome = PersistOutcome::ServedStamped;
+                    } else if (entry.plan == Plan::Compared) {
+                        outcome = PersistOutcome::ServedCompared;
+                    } else if (entry.plan == Plan::View) {
+                        outcome = PersistOutcome::ServedView;
+                    } else {
+                        switch (entry.miss) {
+                        case PersistentMiss::New: outcome = PersistOutcome::New; break;
+                        case PersistentMiss::Gone: outcome = PersistOutcome::Gone; break;
+                        case PersistentMiss::Named: outcome = PersistOutcome::Named; break;
+                        case PersistentMiss::Cache: outcome = PersistOutcome::Cache; break;
+                        case PersistentMiss::Landed: outcome = PersistOutcome::Landed; break;
+                        case PersistentMiss::Verify: outcome = PersistOutcome::Verify; break;
+                        case PersistentMiss::Refused: outcome = entry.refusal; break;
+                        default: break;
+                        }
+                    }
+                    outcomes[element] = static_cast<std::uint8_t>(outcome);
+                }
+                probe.NoteOutcomes(std::move(outcomes));
+            }
+            const bool logKept = !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs);
+            const bool verifyViews = RuntimeSwitches::Set(RuntimeSwitch::VerifyTableViews);
+            const auto verifyView = [&](std::uint32_t element, std::span<const std::uint32_t> words, const ReusedTableElement& kept, const std::shared_ptr<Texture>& texture) {
+                try {
+                    DecodedEntry checked = decodeEntry(element, words);
+                    if (!checked.rejected.empty()) return;
+                    const auto image = kept.source.lock();
+                    const auto versionBefore = image != nullptr ? image->Version() : 0;
+                    const auto pendingBefore = StorageTexture::FindPending(kept.resource.baseAddress, kept.guestBytes);
+                    const bool depthBefore = DepthSurfaceAt(kept.resource.baseAddress);
+                    const auto madeBefore = StorageTexture::CreatedCount();
+                    const auto viewed = lookupSampled(element, prepareSampled(element, words, checked));
+                    auto& viewCounts = TableCounts();
+                    viewCounts.viewsVerified.fetch_add(1, std::memory_order_relaxed);
+                    const bool refreshed = image != nullptr && image->Version() != versionBefore;
+                    if (viewed.get() != texture.get() || refreshed) {
+                        const auto mismatched = viewCounts.viewsMismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (mismatched <= 24) {
+                            AgcDriver::ProfilePrint_nid_no_patch("[tables] VIEW PROOF MISMATCH: entry %u at 0x%llx (%llu bytes, dcc 0x%llx, keys %s) proved the texture %p, the lookup returns %p%s\n", element, static_cast<unsigned long long>(kept.resource.baseAddress), static_cast<unsigned long long>(kept.guestBytes), static_cast<unsigned long long>(kept.resource.dccAddress), DccKeysName(kept.keys), static_cast<const void*>(texture.get()), static_cast<const void*>(viewed.get()), refreshed ? " and refreshed its image" : "");
+                            ReportViewMismatch(context, "persistent-tables", kept, image, versionBefore, pendingBefore, depthBefore, viewed, StorageTexture::CreatedCount() - storageCreated, StorageTexture::CreatedCount() - madeBefore);
+                        }
+                    }
+                } catch (const std::runtime_error&) {
+                }
+            };
+            std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
+            std::vector<std::uint32_t> substitutes;
+            struct Made {
+                std::uint32_t element;
+                ProvedEntry proved;
+                std::string message;
+            };
+            std::vector<Made> made;
+            std::vector<std::uint32_t> unrecorded;
+            std::vector<std::pair<std::uint32_t, std::string>> boundNow;
+            std::array<std::uint64_t, 3> served{};
+            std::array<std::uint64_t, PersistentMissCount> missed{};
+            std::uint64_t verified = 0;
+            std::uint64_t mismatched = 0;
+            std::uint64_t mismatchedDuring = 0;
+            const auto bindKept = [&](std::uint32_t element, std::span<const std::uint32_t> words, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
+                auto& entry = planned[element];
+                if (!entry.bindKnown) {
+                    boundNow.emplace_back(element, bind(element, words, std::move(texture), resource, guestBytes, firstLayer));
+                } else if (entry.boundMessage.empty()) {
+                    place(element, std::move(texture), resource, guestBytes, firstLayer);
+                } else {
+                    table.map[faults + element] = rejectTableElement(table, words, entry.boundMessage);
+                }
+            };
+            {
+                std::size_t stamped = 0;
+                for (const auto& entry : planned) stamped += entry.plan == Plan::Stamped ? 1u : 0u;
+                if (logKept) reserveLookupLog(stamped);
+                textures.reserve(textures.size() + binding.count);
+                textureFirstLayer.reserve(textureFirstLayer.size() + binding.count);
+                describedRanges.reserve(describedRanges.size() + binding.count);
+            }
+            for (std::uint32_t position = 0; position < binding.count; ++position) {
+                const auto element = order.empty() ? position : order[position];
+                probe.Mark(element);
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                if (outside(element)) {
+                    table.map[faults + element] = rejectTableElement(table, words, capacityMessage());
+                    continue;
+                }
+                if (representative(element)) {
+                    substitutes.push_back(element);
+                    continue;
+                }
+                if (partnered(element)) {
+                    const auto partner = partners[element];
+                    const auto index = table.elementTextures[partner];
+                    if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
+                        const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                        const auto partnerResource = DecodeTextureResource(partnerWords);
+                        if (bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false).empty()) {
+                            arrayViewTextures.insert(textures.size() - 1u);
+                            counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else {
+                        static_cast<void>(resolveLive(element, words));
+                    }
+                    continue;
+                }
+                auto& entry = planned[element];
+                if (entry.plan == Plan::Stamped) {
+                    ++served[static_cast<std::size_t>(PersistentKind::Stamped)];
+                    if (logKept) logLookup({entry.texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, entry.stamp, nullptr});
+                    if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, entry.resource);
+                    bindKept(element, words, entry.texture, entry.resource, entry.guestBytes, entry.firstLayer);
+                    continue;
+                }
+                if (entry.plan != Plan::Resolve) {
+                    const auto& kept = synth.elements[element];
+                    if (entry.plan == Plan::View && verifyViews) verifyView(element, words, kept, proved[element]);
+                    ++served[static_cast<std::size_t>(entry.plan == Plan::View ? PersistentKind::View : PersistentKind::Compared)];
+                    if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, kept.resource);
+                    std::array<std::uint32_t, 8> narrowed{};
+                    bindKept(element, firstLayerWords(words, binding.imageShapes.at(element), narrowed, true), std::move(proved[element]), kept.resource, kept.guestBytes, kept.firstLayer);
+                    continue;
+                }
+                const auto miss = entry.verify ? PersistentMiss::Verify : entry.miss;
+                ++missed[static_cast<std::size_t>(miss)];
+                ProvedEntry resolved;
+                auto message = resolveEntry(element, words, &resolved);
+                if (resolved.looked && !representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, resolved.resource);
+                if (entry.verify) {
+                    ++verified;
+                    if (resolved.texture == nullptr || resolved.texture != entry.texture) {
+                        const auto count = ++mismatched + persistent.mismatched.load(std::memory_order_relaxed);
+                        const auto newest = GuestMemory::NewestStamp(entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes));
+                        const bool during = newest > buildGeneration;
+                        if (during) ++mismatchedDuring;
+                        if (!during && count <= PersistentReportedMismatches) AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] VERIFY MISMATCH: entry %u at 0x%llx (%llu bytes, format %u, %ux%u, tile mode %d, %u levels, dcc 0x%llx, %zu shared pages): the record's write stamp %llu, the newest stamp over the range %llu (tracker generation at the build's start %llu), a full resolve's proof %d with stamp %llu; the record holds the texture %p, the resolve returns %p\n", element, static_cast<unsigned long long>(entry.resource.baseAddress), static_cast<unsigned long long>(entry.guestBytes), entry.resource.format, entry.resource.width, entry.resource.height, static_cast<int>(entry.resource.tileMode), entry.resource.mipCount, static_cast<unsigned long long>(entry.resource.dccAddress), GuestMemory::ComparedPagesIn(entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes)), static_cast<unsigned long long>(entry.stamp), static_cast<unsigned long long>(newest), static_cast<unsigned long long>(buildGeneration), static_cast<int>(resolved.proof), static_cast<unsigned long long>(resolved.stamp), static_cast<const void*>(entry.texture.get()), static_cast<const void*>(resolved.texture.get()));
+                    }
+                }
+                const bool recordable = resolved.proof != EntryProof::Live && resolved.texture != nullptr && !resolved.texture->IsDepthCopy() && !resolved.texture->RefreshedPerUse() && !resolved.texture->HasReuseLookup();
+                if (recordable) made.push_back({element, std::move(resolved), std::move(message)});
+                else if (entry.recorded) unrecorded.push_back(element);
+            }
+            probe.Mark(PersistNoElement);
+            for (const auto element : substitutes) {
+                const auto source = representatives[element];
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(source) * 8u, 8u);
+                const auto index = table.elementTextures[source];
+                const auto found = representativeSources.find(source);
+                const auto message = index == std::numeric_limits<std::size_t>::max() || found == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, words, textures[index], found->second);
+                if (!message.empty()) {
+                    table.map[faults + element] = rejectTableElement(table, std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u), message);
+                    counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                table.elementTextures[element] = index;
+                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+                counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+            }
+            mark(PersistentPhase::Loop);
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> stampedRanges;
+            for (const auto& entry : made) {
+                const auto& element = entry.proved.element;
+                if (entry.proved.proof == EntryProof::Stamped) stampedRanges.emplace_back(element.resource.baseAddress, element.resource.baseAddress + element.guestBytes);
+            }
+            if (!stampedRanges.empty()) GuestMemory::ExtendSubscription(*content, stampedRanges);
+            const auto generation = GuestMemory::SubscriptionGeneration(*content);
+            std::vector<bool> pending;
+            const bool anyPending = !stampedRanges.empty() && StorageTexture::PendingOverlapMask(stampedRanges, pending);
+            std::vector<bool> shared(stampedRanges.size(), false);
+            for (std::size_t at = 0; at < stampedRanges.size(); ++at) shared[at] = GuestMemory::ComparedPagesIn(stampedRanges[at].first, static_cast<std::size_t>(stampedRanges[at].second - stampedRanges[at].first)) != 0;
+            std::uint64_t sharedRefusals = 0;
+            std::uint64_t unstable = 0;
+            std::uint64_t refused = 0;
+            {
+                std::lock_guard lock(store.mutex);
+                auto& counts = PersistentCounts();
+                const auto use = store.uses;
+                const auto erase = [&](const PersistentKey& key) {
+                    const auto found = store.records.find(key);
+                    if (found == store.records.end()) return;
+                    UnindexPersistentRecord(store, found->second);
+                    counts.records.fetch_sub(1, std::memory_order_relaxed);
+                    counts.bytes.fetch_sub(found->second.bytes, std::memory_order_relaxed);
+                    store.records.erase(found);
+                    ++store.erasures;
+                };
+                const auto leftView = [&](const PersistentKey& key, const ProvedEntry* proved) {
+                    const auto found = store.records.find(key);
+                    if (found == store.records.end() || found->second.kind != PersistentKind::View) return;
+                    const auto& was = found->second.element;
+                    const auto wasTexture = was.texture.lock();
+                    const auto wasSource = was.source.lock();
+                    if (wasTexture == nullptr || wasTexture->Released() || wasSource == nullptr) return;
+                    if (proved != nullptr && proved->proof == EntryProof::View && proved->element.texture.lock() == wasTexture && proved->element.source.lock() == wasSource) return;
+                    if (store.unstableViews.insert(key).second) ++unstable;
+                };
+                for (const auto element : unrecorded) {
+                    const auto key = keyOf(element);
+                    leftView(key, nullptr);
+                    erase(key);
+                }
+                std::size_t stamped = 0;
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> newRanges;
+                for (auto& entry : made) {
+                    const auto key = keyOf(entry.element);
+                    leftView(key, &entry.proved);
+                    bool valid = !(entry.proved.proof == EntryProof::View && store.unstableViews.contains(key));
+                    if (entry.proved.proof == EntryProof::Stamped) {
+                        const auto at = stamped++;
+                        if (shared[at]) ++sharedRefusals;
+                        valid = valid && !shared[at] && !(anyPending && pending[at]) && GuestMemory::UnchangedSince(entry.proved.element.resource.baseAddress, static_cast<std::size_t>(entry.proved.element.guestBytes), entry.proved.stamp);
+                    }
+                    if (!valid) {
+                        ++refused;
+                        erase(key);
+                        continue;
+                    }
+                    auto [found, inserted] = store.records.try_emplace(key);
+                    if (inserted) ++store.insertions;
+                    auto& record = found->second;
+                    const bool newStamped = entry.proved.proof == EntryProof::Stamped && (inserted || record.kind != PersistentKind::Stamped);
+                    if (inserted) {
+                        counts.records.fetch_add(1, std::memory_order_relaxed);
+                        counts.recordsMade.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        UnindexPersistentRecord(store, record);
+                        counts.bytes.fetch_sub(record.bytes, std::memory_order_relaxed);
+                    }
+                    record.element = std::move(entry.proved.element);
+                    record.kind = entry.proved.proof == EntryProof::Stamped ? PersistentKind::Stamped : entry.proved.proof == EntryProof::Compared ? PersistentKind::Compared : PersistentKind::View;
+                    record.sampledWords = entry.proved.sampledWords;
+                    record.generation = generation;
+                    record.stamp = entry.proved.stamp;
+                    record.claimSerial = claimSerial;
+                    record.releasedSerial = releasedSerial;
+                    record.imports = imports;
+                    record.depthSerial = depthSerial;
+                    record.storageCreated = storageCreated;
+                    record.cacheErasures = std::numeric_limits<std::uint64_t>::max();
+                    record.boundSamplers = boundKey(entry.element);
+                    record.bindKnown = true;
+                    record.boundMessage = std::move(entry.message);
+                    record.lastUse = use;
+                    if (newStamped) {
+                        record.published = store.publishes + 1u;
+                        newRanges.emplace_back(record.element.resource.baseAddress, record.element.resource.baseAddress + record.element.guestBytes);
+                    }
+                    if (record.kind == PersistentKind::View) {
+                        const auto viewed = record.element.source.lock();
+                        record.viewByKey = viewed != nullptr && ViewSourceByKey(context, record.element.resource, *viewed);
+                        if (!record.viewByKey) counts.offKeyViews.fetch_add(1, std::memory_order_relaxed);
+                        NotePersistentViewSize(store, record, true);
+                        record.viewStates[record.viewNext] = state;
+                        record.viewNext = static_cast<std::uint8_t>((record.viewNext + 1u) % record.viewStates.size());
+                    }
+                    if (record.kind == PersistentKind::Stamped && record.element.guestBytes != 0) {
+                        const auto begin = record.element.resource.baseAddress;
+                        for (auto block = GuestMemory::WriteBlockOf(begin); block <= GuestMemory::WriteBlockOf(begin + record.element.guestBytes - 1u); ++block) {
+                            record.blocks.push_back(block);
+                            store.byBlock[block].push_back(&record);
+                        }
+                    }
+                    record.bytes = PersistentRecordBytes(record);
+                    counts.bytes.fetch_add(record.bytes, std::memory_order_relaxed);
+                }
+                for (auto& [element, message] : boundNow) {
+                    const auto found = store.records.find(keyOf(element));
+                    if (found == store.records.end()) continue;
+                    found->second.boundSamplers = boundKey(element);
+                    found->second.bindKnown = true;
+                    found->second.boundMessage = std::move(message);
+                }
+                for (std::uint32_t element = 0; element < binding.count; ++element) {
+                    const auto& entry = planned[element];
+                    if (entry.plan == Plan::View) {
+                        if (!entry.importsChecked && !entry.viewCreated && !entry.epochMoved) continue;
+                        const auto found = store.records.find(keyOf(element));
+                        if (found == store.records.end()) continue;
+                        auto& viewed = found->second;
+                        if (entry.importsChecked) viewed.imports = imports;
+                        if (entry.viewCreated) viewed.storageCreated = storageCreated;
+                        if (entry.epochMoved) {
+                            viewed.viewStates[viewed.viewNext] = state;
+                            viewed.viewNext = static_cast<std::uint8_t>((viewed.viewNext + 1u) % viewed.viewStates.size());
+                        }
+                        continue;
+                    }
+                    if (entry.plan != Plan::Stamped) continue;
+                    const auto found = store.records.find(keyOf(element));
+                    if (found == store.records.end()) continue;
+                    found->second.cacheErasures = entry.cacheErasures;
+                    found->second.cached = entry.cached;
+                    if (entry.depthChecked) found->second.depthSerial = depthSerial;
+                    if (entry.importsChecked) found->second.imports = imports;
+                }
+                if (!newRanges.empty()) {
+                    ++store.publishes;
+                    for (const auto& range : newRanges) store.added.emplace_back(store.publishes, range);
+                    if (store.added.size() > PersistentAddedLimit) {
+                        store.added.erase(store.added.begin(), store.added.begin() + static_cast<std::ptrdiff_t>(store.added.size() / 2u));
+                        store.addedFloor = store.added.front().first;
+                    }
+                }
+                TrimPersistentStore(store);
+            }
+            mark(PersistentPhase::Publish);
+            for (std::size_t phase = 0; phase < PersistentPhaseCount; ++phase) persistent.phaseNanoseconds[phase].fetch_add(phaseTimes[phase], std::memory_order_relaxed);
+            for (std::size_t kind = 0; kind < served.size(); ++kind) {
+                if (served[kind] != 0) persistent.served[kind].fetch_add(served[kind], std::memory_order_relaxed);
+            }
+            for (std::size_t why = 0; why < missed.size(); ++why) {
+                if (missed[why] != 0) persistent.resolved[why].fetch_add(missed[why], std::memory_order_relaxed);
+            }
+            if (!unrecorded.empty()) persistent.unrecorded.fetch_add(unrecorded.size(), std::memory_order_relaxed);
+            if (refused != 0) persistent.recordsRefused.fetch_add(refused, std::memory_order_relaxed);
+            if (sharedRefusals != 0) persistent.sharedRefused.fetch_add(sharedRefusals, std::memory_order_relaxed);
+            if (unstable != 0) persistent.unstableViews.fetch_add(unstable, std::memory_order_relaxed);
+            if (verified != 0) persistent.verified.fetch_add(verified, std::memory_order_relaxed);
+            if (mismatched != 0) persistent.mismatched.fetch_add(mismatched, std::memory_order_relaxed);
+            if (mismatchedDuring != 0) persistent.mismatchedDuring.fetch_add(mismatchedDuring, std::memory_order_relaxed);
+            persistent.nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        };
         const auto state = CurrentTableState();
         const auto importsAtStart = HostImportSetGeneration();
         std::vector<std::shared_ptr<Texture>> cached;
         const bool storageTable = std::find(binding.imageWritten.begin(), binding.imageWritten.end(), true) != binding.imageWritten.end();
+        if (!storageTable && item != nullptr && state.epoch != 0 && !RuntimeSwitches::Set(RuntimeSwitch::NoPersistTables) && binding.count >= PersistentMinimumEntries()) {
+            if (const auto store = PersistentStoreFor(table.map); store != nullptr) {
+                buildPersistent(*store, state);
+                traceVram("persistent");
+                continue;
+            }
+        }
         const std::size_t distanceBucket = profiled && !storageTable ? NoteTableDistance(binding) : TableDistanceBuckets - 1;
         const std::size_t sight = profiled && !storageTable && binding.count >= TableSightMinimumEntries ? NoteTableSight(binding) : TableSightNames.size();
         auto* reused = storageTable || item == nullptr ? nullptr : FindReusedTable(context.device, binding, state, profiled ? &account.differences : nullptr);
@@ -8945,6 +10676,7 @@ void ShaderResources::resolveImageTables() {
             const auto releasedSerial = DepthSurfacesReleased();
             const bool serialsHeld = reused->claimSerial == claimSerial && reused->releasedSerial == releasedSerial;
             std::vector<std::shared_ptr<Texture>> proved;
+            const auto provedStorageCreated = StorageTexture::CreatedCount();
             if (serialsHeld && reused->views != 0 && !reused->viewRecheck && !RuntimeSwitches::Set(RuntimeSwitch::NoTableViewProof) && reused->viewImports == HostImportSetGeneration()) {
                 const TableClock clock(account, TablePhase::Skip);
                 proved.assign(binding.count, nullptr);
@@ -8965,6 +10697,7 @@ void ShaderResources::resolveImageTables() {
             auto next = cached.begin();
             for (std::uint32_t position = 0; position < binding.count; ++position) {
                 const auto element = reused->order.empty() ? position : reused->order[position];
+                probe.Mark(element);
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 const auto& entry = reused->elements[element];
                 if (static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) {
@@ -8996,13 +10729,19 @@ void ShaderResources::resolveImageTables() {
                                 if (checked.rejected.empty()) {
                                     const auto image = entry.source.lock();
                                     const auto versionBefore = image != nullptr ? image->Version() : 0;
+                                    const auto pendingBefore = StorageTexture::FindPending(entry.resource.baseAddress, entry.guestBytes);
+                                    const bool depthBefore = DepthSurfaceAt(entry.resource.baseAddress);
+                                    const auto madeBefore = StorageTexture::CreatedCount();
                                     const auto viewed = lookupSampled(element, prepareSampled(element, words, checked));
                                     auto& viewCounts = TableCounts();
                                     viewCounts.viewsVerified.fetch_add(1, std::memory_order_relaxed);
                                     const bool refreshed = image != nullptr && image->Version() != versionBefore;
                                     if (viewed.get() != proved[element].get() || refreshed) {
                                         const auto mismatched = viewCounts.viewsMismatched.fetch_add(1, std::memory_order_relaxed) + 1;
-                                        if (mismatched <= 24) AgcDriver::ProfilePrint_nid_no_patch("[tables] VIEW PROOF MISMATCH: entry %u at 0x%llx (%llu bytes, dcc 0x%llx, keys %s) proved the texture %p, the lookup returns %p%s\n", element, static_cast<unsigned long long>(entry.resource.baseAddress), static_cast<unsigned long long>(entry.guestBytes), static_cast<unsigned long long>(entry.resource.dccAddress), DccKeysName(entry.keys), static_cast<const void*>(proved[element].get()), static_cast<const void*>(viewed.get()), refreshed ? " and refreshed its image" : "");
+                                        if (mismatched <= 24) {
+                                            AgcDriver::ProfilePrint_nid_no_patch("[tables] VIEW PROOF MISMATCH: entry %u at 0x%llx (%llu bytes, dcc 0x%llx, keys %s) proved the texture %p, the lookup returns %p%s\n", element, static_cast<unsigned long long>(entry.resource.baseAddress), static_cast<unsigned long long>(entry.guestBytes), static_cast<unsigned long long>(entry.resource.dccAddress), DccKeysName(entry.keys), static_cast<const void*>(proved[element].get()), static_cast<const void*>(viewed.get()), refreshed ? " and refreshed its image" : "");
+                                            ReportViewMismatch(context, "tables", entry, image, versionBefore, pendingBefore, depthBefore, viewed, StorageTexture::CreatedCount() - provedStorageCreated, StorageTexture::CreatedCount() - madeBefore);
+                                        }
                                     }
                                 }
                             } catch (const std::runtime_error&) {
@@ -9045,6 +10784,7 @@ void ShaderResources::resolveImageTables() {
                     }
                 }
             }
+            probe.Mark(PersistNoElement);
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto& entry = reused->elements[element];
                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
@@ -9079,9 +10819,6 @@ void ShaderResources::resolveImageTables() {
         fresh.bound.assign(binding.count, {});
         fresh.claimSerial = MultisampleClaimSerial();
         fresh.releasedSerial = DepthSurfacesReleased();
-        const bool compareSkip = !RuntimeSwitches::Set(RuntimeSwitch::NoTableCompareSkip) && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && binding.count >= ParallelTableMinimumEntries;
-        const bool viewProof = !RuntimeSwitches::Set(RuntimeSwitch::NoTableViewProof) && binding.count >= viewProofMinimumEntries.load(std::memory_order_relaxed);
-        const bool dccViewProof = viewProof && !RuntimeSwitches::Set(RuntimeSwitch::NoDccViewProof);
         bool reusable = state.epoch != 0;
         std::vector<std::uint32_t> partners;
         resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
@@ -9119,6 +10856,7 @@ void ShaderResources::resolveImageTables() {
         };
         for (std::uint32_t position = 0; position < binding.count; ++position) {
             const auto element = order.empty() ? position : order[position];
+            probe.Mark(element);
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
             const auto absolute = static_cast<std::uint64_t>(table.elementBase) + element;
             if (absolute >= context.imageTableCapacity) {
@@ -9227,24 +10965,17 @@ void ShaderResources::resolveImageTables() {
             if (reusable && isCandidate(element)) {
                 record(element) = candidateEntry(element);
             } else if (reusable) {
-                const auto& log = lookupLog();
-                const auto* looked = log.empty() ? nullptr : &log.back();
-                if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
-                    fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
+                auto proved = proveLookup(sampled, texture, firstLayer);
+                if (proved.proof == EntryProof::Stamped) {
+                    fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), proved.stamp});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.queryElements.push_back(element);
-                } else if (compareSkip && looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
-                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
-                    compared.compared = true;
-                    record(element) = std::move(compared);
-                } else if (viewProof && looked != nullptr && texture != nullptr && looked->object == texture.get() && looked->source != nullptr && (sampled.resource.dccAddress == 0 ? looked->keys == DccKeys::Uncompressed : dccViewProof) && !looked->depth && looked->committed.empty() && sampled.guestBytes != 0 && texture->SharedStorageSource().get() == looked->source && !texture->IsDepthCopy() && !texture->RefreshedPerUse() && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
-                    ReusedTableElement viewed{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
-                    viewed.view = true;
-                    viewed.keys = looked->keys;
-                    viewed.source = texture->SharedStorageSource();
-                    record(element) = std::move(viewed);
+                }
+                if (proved.proof != EntryProof::Live) {
+                    record(element) = std::move(proved.element);
                 } else {
+                    const auto& log = lookupLog();
+                    const auto* looked = log.empty() ? nullptr : &log.back();
                     if (profiled) {
                         auto& tableCounts = TableCounts();
                         const std::size_t why = looked == nullptr ? 0u : looked->object != texture.get() ? 1u : looked->source != nullptr ? 2u : looked->generation == 0 ? 3u : looked->keys != DccKeys::Uncompressed ? 4u : 5u;
@@ -9273,6 +11004,7 @@ void ShaderResources::resolveImageTables() {
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
         }
+        probe.Mark(PersistNoElement);
         for (const auto element : substitutes) {
             const auto representative = representatives[element];
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
@@ -9488,6 +11220,76 @@ void SetViewProofMinimumEntriesForTest(std::size_t entries) {
 
 void SetStampVerifyHookForTest(void (*hook)(std::uint64_t address)) {
     stampVerifyHookForTest.store(hook, std::memory_order_release);
+}
+
+PersistTableCounts PersistTableCounted() {
+    const auto& counts = PersistCounts();
+    const auto count = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
+    const auto entries = [&](PersistClass kind) { return count(counts.entries[static_cast<std::size_t>(kind)]); };
+    static_assert(PersistDeltaBuckets == 6 && PersistOutcomeCount == 23);
+    PersistTableCounts result{count(counts.builds), count(counts.firstBuilds), count(counts.addresses), entries(PersistClass::FirstBuild), entries(PersistClass::Unchanged), entries(PersistClass::NewWords), entries(PersistClass::OtherTexture), entries(PersistClass::SourceWritten), entries(PersistClass::PerUseCopy), entries(PersistClass::ShaderWritten), count(counts.droppedWords), count(counts.tableBlocks), count(counts.blocksWritten), count(counts.blocksCpuWritten), count(counts.blocksUnknown)};
+    for (std::size_t bucket = 0; bucket < PersistDeltaBuckets; ++bucket) {
+        result.deltaBuilds[bucket] = count(counts.deltaBuilds[bucket]);
+        result.deltaEntries[bucket] = count(counts.deltaEntries[bucket]);
+    }
+    for (std::size_t outcome = 0; outcome < PersistOutcomeCount; ++outcome) {
+        result.outcomes[outcome][0] = count(counts.outcomeEntries[outcome][0]);
+        result.outcomes[outcome][1] = count(counts.outcomeEntries[outcome][1]);
+    }
+    return result;
+}
+
+void SetPersistTableMinimumEntriesForTest(std::uint32_t entries) {
+    persistTableMinimumEntries.store(entries == 0 ? PersistTableDefaultEntries : entries, std::memory_order_relaxed);
+}
+
+PersistentTableStats PersistentTableCounted() {
+    const auto& counts = PersistentCounts();
+    const auto load = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
+    PersistentTableStats stats;
+    stats.builds = load(counts.builds);
+    stats.entries = load(counts.entries);
+    stats.servedStamped = load(counts.served[static_cast<std::size_t>(PersistentKind::Stamped)]);
+    stats.servedCompared = load(counts.served[static_cast<std::size_t>(PersistentKind::Compared)]);
+    stats.servedViews = load(counts.served[static_cast<std::size_t>(PersistentKind::View)]);
+    for (std::size_t why = 0; why < PersistentMissCount; ++why) stats.resolved[why] = load(counts.resolved[why]);
+    stats.recordsMade = load(counts.recordsMade);
+    stats.recordsRefused = load(counts.recordsRefused);
+    stats.named = load(counts.named);
+    stats.overflows = load(counts.overflows);
+    stats.sweeps = load(counts.sweeps);
+    stats.verified = load(counts.verified);
+    stats.mismatched = load(counts.mismatched);
+    stats.offKeyViews = load(counts.offKeyViews);
+    stats.records = load(counts.records);
+    stats.layoutHits = load(counts.layoutHits);
+    stats.layoutMisses = load(counts.layoutMisses);
+    stats.layoutEvicted = load(counts.layoutEvicted);
+    stats.layoutVerified = load(counts.layoutVerified);
+    stats.layoutMismatched = load(counts.layoutMismatched);
+    stats.indexUsed = load(counts.indexUsed);
+    stats.indexRebuilt = load(counts.indexRebuilt);
+    stats.indexAvoided = load(counts.indexAvoided);
+    stats.indexMismatched = load(counts.indexMismatched);
+    return stats;
+}
+
+void SetPersistentTableMinimumEntriesForTest(std::uint32_t entries) {
+    persistentMinimumOverride.store(entries, std::memory_order_relaxed);
+}
+
+void SetPersistentVerifyRotationForTest(std::uint64_t rotation) {
+    persistentVerifyRotation.store(rotation != 0 ? rotation : PersistentVerifyRotation, std::memory_order_relaxed);
+}
+
+void ClearPersistentTablesForTest() {
+    std::vector<std::shared_ptr<PersistentStore>> stores;
+    {
+        auto& all = PersistentTableStores();
+        std::lock_guard lock(all.mutex);
+        stores.swap(all.stores);
+    }
+    for (const auto& store : stores) ForgetPersistentStore(*store);
 }
 
 ImageTableReuseCounts ImageTableReuses() {

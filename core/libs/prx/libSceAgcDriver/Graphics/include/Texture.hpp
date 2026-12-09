@@ -426,6 +426,7 @@ public:
     // as it was, and one that finds it unchanged since an earlier read knows the registry is what
     // it was then.
     static std::uint64_t PendingSerial();
+    static std::uint64_t CreatedCount();
     static bool PendingClearOnThread(std::uint64_t address, std::size_t bytes);
     static std::uint64_t OwnPendingMoves();
     static std::uint64_t OwnRefreshWork();

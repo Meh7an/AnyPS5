@@ -50,6 +50,11 @@ enum class RuntimeSwitch : std::size_t {
     NoPendingDemote,
     NoTableStateRefresh,
     NoSampledPoolReclaim,
+    NoPersistTables,
+    VerifyPersistTables,
+    RelaxPersistViews,
+    NoSharedLayoutMemo,
+    NoPersistRecordIndex,
     Count,
 };
 

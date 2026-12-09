@@ -57,6 +57,11 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PENDING_DEMOTE",
     "APS5_NO_TABLE_STATE_REFRESH",
     "APS5_NO_SAMPLED_POOL_RECLAIM",
+    "APS5_NO_PERSIST_TABLES",
+    "APS5_VERIFY_PERSIST_TABLES",
+    "APS5_PERSIST_RELAXED_VIEWS",
+    "APS5_NO_SHARED_LAYOUT_MEMO",
+    "APS5_NO_PERSIST_RECORD_INDEX",
 };
 
 struct SwitchValues {
@@ -102,6 +107,11 @@ struct SwitchValues {
             std::getenv("APS5_NO_PENDING_DEMOTE") != nullptr,
             std::getenv("APS5_NO_TABLE_STATE_REFRESH") != nullptr,
             std::getenv("APS5_NO_SAMPLED_POOL_RECLAIM") != nullptr,
+            std::getenv("APS5_NO_PERSIST_TABLES") != nullptr,
+            std::getenv("APS5_VERIFY_PERSIST_TABLES") != nullptr,
+            std::getenv("APS5_PERSIST_RELAXED_VIEWS") != nullptr,
+            std::getenv("APS5_NO_SHARED_LAYOUT_MEMO") != nullptr,
+            std::getenv("APS5_NO_PERSIST_RECORD_INDEX") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
