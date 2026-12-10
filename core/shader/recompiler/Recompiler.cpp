@@ -1255,39 +1255,16 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     return key;
 }
 
-bool claimSpecializedReloadCheck(const std::vector<std::byte>& key) {
-    static std::mutex mutex;
-    static std::set<std::vector<std::byte>> checked;
-    std::lock_guard lock(mutex);
-    return checked.insert(key).second;
-}
-
-void checkReloadedWords(const std::vector<std::uint32_t>& read, const std::vector<std::uint32_t>& built) {
-    static std::mutex mutex;
-    static std::uint64_t modules = 0;
-    static std::uint64_t different = 0;
-    static std::uint64_t compared = 0;
-    static std::uint64_t largest = 0;
-    static std::uint64_t large = 0;
-    std::lock_guard lock(mutex);
-    ++modules;
-    compared += built.size();
-    largest = std::max<std::uint64_t>(largest, built.size());
-    if (built.size() >= 500000u) ++large;
-    if (read != built) ++different;
-    std::fprintf(stderr, "[specialized-reload-check] %s: %zu words read, %zu built; so far %llu modules, %llu different, %llu words compared, %llu modules of 500,000 words or more, largest %llu\n", read == built ? "same" : "DIFFERENT", read.size(), built.size(), static_cast<unsigned long long>(modules), static_cast<unsigned long long>(different), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(large), static_cast<unsigned long long>(largest));
+bool specializedCacheEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
+    return enabled;
 }
 
 std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    static const bool verify = std::getenv("APS5_VERIFY_SPECIALIZED_RELOAD") != nullptr;
-    if (!enabled) return specializeWords(artifact, classes, constants, target);
+    if (!specializedCacheEnabled()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) {
-        if (verify && claimSpecializedReloadCheck(key)) checkReloadedWords(words, specializeWords(artifact, classes, constants, target));
-        return words;
-    }
+    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
     words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
@@ -1347,11 +1324,40 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     return {std::move(module), std::move(spirv)};
 }
 
+struct SpecializedWordsCounts {
+    std::atomic<std::uint64_t> rebuilt{0}, reloadedFile{0}, reloadedPending{0}, reloadedBytes{0}, diskMisses{0}, mismatches{0};
+};
+
+SpecializedWordsCounts& specializedWordsCounts() {
+    static SpecializedWordsCounts counts;
+    return counts;
+}
+
 SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
-    auto spirv = InternSpirv(cachedSpecializeWords(artifact, classes, constants, target));
+    auto& counts = specializedWordsCounts();
+    std::vector<std::byte> key;
+    if (specializedCacheEnabled()) {
+        key = specializedCacheKey(artifact, classes, constants, target);
+        std::vector<std::uint32_t> words;
+        bool pending = false;
+        if (!ShaderDiskCache::LoadSpecialized(key, words, &pending)) {
+            counts.diskMisses.fetch_add(1, std::memory_order_relaxed);
+        } else if (auto loaded = InternSpirv(std::move(words)); loaded.ContentHash() != module.hash) {
+            counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);
+            counts.reloadedBytes.fetch_add(loaded.size() * sizeof(std::uint32_t), std::memory_order_relaxed);
+            module.spirv = loaded.Weaken();
+            keepSpecializedWords(loaded);
+            return loaded;
+        }
+    }
+    auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
+    counts.rebuilt.fetch_add(1, std::memory_order_relaxed);
+    if (!key.empty()) ShaderDiskCache::StoreSpecialized(std::move(key), spirv.Copy());
     module.spirv = spirv.Weaken();
     keepSpecializedWords(spirv);
     return spirv;
@@ -2965,6 +2971,12 @@ void SetResourcePlanReportHook(std::function<void()> hook) {
     auto& plans = resourcePlans();
     std::lock_guard lock(plans.reportMutex);
     plans.reportHook = std::move(hook);
+}
+
+SpecializedWordsCounters SpecializedWordsTotals() {
+    auto& counts = specializedWordsCounts();
+    const auto pending = counts.reloadedPending.load(std::memory_order_relaxed);
+    return {counts.rebuilt.load(std::memory_order_relaxed), counts.reloadedFile.load(std::memory_order_relaxed) + pending, counts.reloadedBytes.load(std::memory_order_relaxed), pending, counts.diskMisses.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed)};
 }
 
 ResourcePlanCounters ResourcePlanTotals() {
