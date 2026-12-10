@@ -4526,6 +4526,9 @@ struct PersistentCounters {
     std::atomic<std::uint64_t> reuseStampedEntries{0};
     std::atomic<std::uint64_t> writeBacks{0};
     std::atomic<std::uint64_t> skippedWriteBacks{0};
+    std::atomic<std::uint64_t> checksReused{0};
+    std::atomic<std::uint64_t> checksRedone{0};
+    std::atomic<std::uint64_t> checksDiffered{0};
     std::atomic<std::uint64_t> builds{0};
     std::atomic<std::uint64_t> entries{0};
     std::array<std::atomic<std::uint64_t>, 3> served{};
@@ -4598,6 +4601,8 @@ struct PersistentRecord {
     std::uint64_t boundSamplers = 0;
     bool bindKnown = false;
     std::string boundMessage;
+    std::array<std::uint64_t, 4> passedChecks{};
+    std::uint8_t passedNext = 0;
     std::vector<std::uint64_t> blocks;
     std::uint64_t lastUse = 0;
     std::uint64_t bytes = 0;
@@ -4606,6 +4611,10 @@ struct PersistentRecord {
     std::uint8_t viewNext = 0;
     bool viewByKey = true;
 };
+
+bool PassedCheck(const PersistentRecord& record, std::uint64_t check) {
+    return std::find(record.passedChecks.begin(), record.passedChecks.end(), check) != record.passedChecks.end();
+}
 
 struct PersistentStore {
     std::mutex mutex;
@@ -4895,6 +4904,7 @@ void reportPersistentTables() {
     std::string held;
     for (std::size_t part = 0; part < ReusePartCount; ++part) held += std::string(" ") + ReusePartNames[part] + " " + std::to_string(count(counts.reuseHeld[part])) + ";";
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] stamp records written back after a build: %llu, left as they were %llu\n", count(counts.writeBacks), count(counts.skippedWriteBacks));
+    AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] sampler checks of entries served by a record: %llu reused, %llu done again, %llu saved results that a fresh check contradicted\n", count(counts.checksReused), count(counts.checksRedone), count(counts.checksDiffered));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] builds after another build of the same table: %llu (%llu entries); unchanged since it:%s all of these %llu builds (%llu entries); all that stamp records need %llu builds (%llu entries)\n", count(counts.reuseBuilds), count(counts.reuseEntries), held.c_str(), count(counts.reuseWhole), count(counts.reuseWholeEntries), count(counts.reuseStamped), count(counts.reuseStampedEntries));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] tables of %u or more entries, since the start: %llu builds, %llu entries; served from records: stamped %llu, compared %llu, views %llu; resolved:%s not recordable %llu; records made %llu (refused at publish %llu, of them over shared pages %llu; views that left their view %llu, views over an image the lookup would not choose by key %llu), held %llu (%llu MiB of %llu), evicted %llu, stores dropped %llu; write events naming records %llu, overflows %llu; sweeps %llu, of new ranges only %llu (failed spans %llu); verify: %llu checked, %llu mismatched (%llu of them with the newest write stamp made during the build); layout memo: %llu hits, %llu misses, %llu evicted, %llu verified, %llu mismatched; record index: %llu builds used it (%llu finds avoided), %llu rebuilt, %llu mismatched; time %.0f ms, by phase:%s\n", PersistentMinimumEntries(), count(counts.builds), count(counts.entries), count(counts.served[0]), count(counts.served[1]), count(counts.served[2]), missed.c_str(), count(counts.unrecorded), count(counts.recordsMade), count(counts.recordsRefused), count(counts.sharedRefused), count(counts.unstableViews), count(counts.offKeyViews), count(counts.records), count(counts.bytes) >> 20u, static_cast<unsigned long long>(PersistentByteCap() >> 20u), count(counts.evicted), count(counts.storesDropped), count(counts.named), count(counts.overflows), count(counts.sweeps), count(counts.addedSweeps), count(counts.sweepFailures), count(counts.verified), count(counts.mismatched), count(counts.mismatchedDuring), count(counts.layoutHits), count(counts.layoutMisses), count(counts.layoutEvicted), count(counts.layoutVerified), count(counts.layoutMismatched), count(counts.indexUsed), count(counts.indexAvoided), count(counts.indexRebuilt), count(counts.indexMismatched), static_cast<double>(counts.nanoseconds.load(std::memory_order_relaxed)) / 1e6, phases.c_str());
 }
@@ -10058,8 +10068,49 @@ void ShaderResources::resolveImageTables() {
                 key.depthCompare = element < binding.imageDepthCompare.size() && binding.imageDepthCompare[element];
                 return key;
             };
+            const bool ownSamplerKey = !RuntimeSwitches::Set(RuntimeSwitch::NoPersistSamplerKey);
             const auto samplerHash = hashWords(14695981039346656037ull, samplerKey.data(), samplerKey.size());
-            const auto boundKey = [&](std::uint32_t element) { return PersistMix(samplerHash ^ PersistMix(static_cast<std::uint64_t>(binding.imageSamplers.at(element)) + 1u)); };
+            std::vector<std::uint64_t> samplerFacts;
+            if (ownSamplerKey) {
+                samplerFacts.reserve(stageSamplers.size());
+                for (std::size_t sampler = 0; sampler < stageSamplers.size(); ++sampler) {
+                    const auto& source = samplerSources.at(table.firstSampler + sampler);
+                    const auto& checked = *stageSamplers[sampler];
+                    std::uint64_t facts = (checked.RequiresFilterMinmax() ? 1u : 0u) | (checked.ReadsOpaqueBlackBorder() ? 2u : 0u) | (checked.RequiresNonSeamlessCube() ? 4u : 0u) | (checked.DisablesDegamma() ? 8u : 0u);
+                    try {
+                        const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
+                        const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                        if (border) facts |= source.integerBorder ? 48u : 16u;
+                        if (SingleLevelSamplerWords(source.words, true, false).has_value()) facts |= 64u;
+                    } catch (const std::runtime_error& error) {
+                        facts |= 128u | (static_cast<std::uint64_t>(std::hash<std::string_view>{}(error.what())) << 8u);
+                    }
+                    samplerFacts.push_back(facts);
+                }
+            }
+            const auto boundKey = [&](std::uint32_t element) -> std::uint64_t {
+                const auto mask = static_cast<std::uint64_t>(binding.imageSamplers.at(element));
+                if (!ownSamplerKey) return PersistMix(samplerHash ^ PersistMix(mask + 1u));
+                std::uint64_t key = 1u;
+                for (auto left = mask; left != 0u; left &= left - 1u) {
+                    const auto sampler = static_cast<std::size_t>(std::countr_zero(left));
+                    if (sampler >= samplerFacts.size()) key = PersistMix(key ^ PersistMix(~static_cast<std::uint64_t>(sampler)));
+                    else if (samplerFacts[sampler] != 0u) key = PersistMix(key ^ PersistMix(samplerFacts[sampler]));
+                }
+                return key | 1u;
+            };
+            const auto rememberCheck = [&](PersistentRecord& record, std::uint32_t element, std::string message) {
+                const auto check = boundKey(element);
+                if (ownSamplerKey && message.empty()) {
+                    if (PassedCheck(record, check)) return;
+                    record.passedChecks[record.passedNext] = check;
+                    record.passedNext = static_cast<std::uint8_t>((record.passedNext + 1u) % record.passedChecks.size());
+                    return;
+                }
+                record.boundSamplers = check;
+                record.bindKnown = true;
+                record.boundMessage = std::move(message);
+            };
             mark(PersistentPhase::Layout);
             const bool sweeping = !PersistentBroken("sweep");
             std::shared_ptr<GuestMemory::WriteSubscription> content;
@@ -10281,8 +10332,13 @@ void ShaderResources::resolveImageTables() {
                         ++synth.views;
                     }
                     entry.texture = std::move(texture);
-                    entry.bindKnown = record.bindKnown && record.boundSamplers == boundKey(element);
-                    if (entry.bindKnown) entry.boundMessage = record.boundMessage;
+                    const auto check = boundKey(element);
+                    if (ownSamplerKey && PassedCheck(record, check)) {
+                        entry.bindKnown = true;
+                    } else if (record.bindKnown && record.boundSamplers == check) {
+                        entry.bindKnown = true;
+                        entry.boundMessage = record.boundMessage;
+                    }
                 }
                 if (useIndex) {
                     index.layout = layoutIdentity;
@@ -10431,8 +10487,19 @@ void ShaderResources::resolveImageTables() {
             std::uint64_t verified = 0;
             std::uint64_t mismatched = 0;
             std::uint64_t mismatchedDuring = 0;
+            std::uint64_t checksReused = 0;
+            std::uint64_t checksRedone = 0;
+            std::uint64_t checksDiffered = 0;
             const auto bindKept = [&](std::uint32_t element, std::span<const std::uint32_t> words, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
                 auto& entry = planned[element];
+                if (entry.bindKnown && verify) {
+                    const auto fresh = refusal(element, words, texture, resource);
+                    if (fresh != entry.boundMessage) {
+                        if (++checksDiffered + persistent.checksDiffered.load(std::memory_order_relaxed) <= PersistentReportedMismatches) AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] SAMPLER CHECK MISMATCH: entry %u: saved \"%s\", a fresh check says \"%s\"\n", element, entry.boundMessage.c_str(), fresh.c_str());
+                        entry.bindKnown = false;
+                    }
+                }
+                ++(entry.bindKnown ? checksReused : checksRedone);
                 if (!entry.bindKnown) {
                     boundNow.emplace_back(element, bind(element, words, std::move(texture), resource, guestBytes, firstLayer));
                 } else if (entry.boundMessage.empty()) {
@@ -10609,9 +10676,12 @@ void ShaderResources::resolveImageTables() {
                     record.depthSerial = depthSerial;
                     record.storageCreated = storageCreated;
                     record.cacheErasures = std::numeric_limits<std::uint64_t>::max();
-                    record.boundSamplers = boundKey(entry.element);
-                    record.bindKnown = true;
-                    record.boundMessage = std::move(entry.message);
+                    record.boundSamplers = 0;
+                    record.bindKnown = false;
+                    record.boundMessage.clear();
+                    record.passedChecks = {};
+                    record.passedNext = 0;
+                    rememberCheck(record, entry.element, std::move(entry.message));
                     record.lastUse = use;
                     if (newStamped) {
                         record.published = store.publishes + 1u;
@@ -10637,10 +10707,7 @@ void ShaderResources::resolveImageTables() {
                 }
                 for (auto& [element, message] : boundNow) {
                     const auto found = store.records.find(keyOf(element));
-                    if (found == store.records.end()) continue;
-                    found->second.boundSamplers = boundKey(element);
-                    found->second.bindKnown = true;
-                    found->second.boundMessage = std::move(message);
+                    if (found != store.records.end()) rememberCheck(found->second, element, std::move(message));
                 }
                 const bool skipWriteBacks = !RuntimeSwitches::Set(RuntimeSwitch::NoPersistWriteBackSkip);
                 std::uint64_t writeBacks = 0;
@@ -10704,6 +10771,9 @@ void ShaderResources::resolveImageTables() {
             if (verified != 0) persistent.verified.fetch_add(verified, std::memory_order_relaxed);
             if (mismatched != 0) persistent.mismatched.fetch_add(mismatched, std::memory_order_relaxed);
             if (mismatchedDuring != 0) persistent.mismatchedDuring.fetch_add(mismatchedDuring, std::memory_order_relaxed);
+            if (checksReused != 0) persistent.checksReused.fetch_add(checksReused, std::memory_order_relaxed);
+            if (checksRedone != 0) persistent.checksRedone.fetch_add(checksRedone, std::memory_order_relaxed);
+            if (checksDiffered != 0) persistent.checksDiffered.fetch_add(checksDiffered, std::memory_order_relaxed);
             persistent.nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         };
         const auto state = CurrentTableState();
@@ -11359,6 +11429,9 @@ PersistentTableStats PersistentTableCounted() {
     stats.reuseStamped = load(counts.reuseStamped);
     stats.writeBacks = load(counts.writeBacks);
     stats.skippedWriteBacks = load(counts.skippedWriteBacks);
+    stats.checksReused = load(counts.checksReused);
+    stats.checksRedone = load(counts.checksRedone);
+    stats.checksDiffered = load(counts.checksDiffered);
     return stats;
 }
 

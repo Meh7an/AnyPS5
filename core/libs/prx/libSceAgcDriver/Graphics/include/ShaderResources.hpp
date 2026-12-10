@@ -273,6 +273,9 @@ struct PersistentTableStats {
     std::uint64_t reuseStamped = 0;
     std::uint64_t writeBacks = 0;
     std::uint64_t skippedWriteBacks = 0;
+    std::uint64_t checksReused = 0;
+    std::uint64_t checksRedone = 0;
+    std::uint64_t checksDiffered = 0;
 };
 PersistentTableStats PersistentTableCounted();
 void SetPersistentTableMinimumEntriesForTest(std::uint32_t entries);

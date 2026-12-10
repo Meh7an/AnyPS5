@@ -80,10 +80,20 @@ alignas(256) constexpr std::array<std::uint32_t, 28> DccTableCode{
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
-bool DccShader = false;
+alignas(256) constexpr std::array<std::uint32_t, 30> DirectSamplerTableCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x00690401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
 
-const std::array<std::uint32_t, 28>& CurrentCode() {
-    return DccShader ? DccTableCode : TableCode;
+bool DccShader = false;
+bool DirectSamplerShader = false;
+
+std::span<const std::uint32_t> CurrentCode() {
+    if (DirectSamplerShader) return DirectSamplerTableCode;
+    if (DccShader) return DccTableCode;
+    return TableCode;
 }
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
@@ -1197,6 +1207,51 @@ bool RunPersistentTables(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
         Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistWriteBackSkip, false);
         const auto afterAll = Graphics::PersistentTableCounted();
         Require(afterAll.writeBacks > afterQuiet.writeBacks && afterAll.skippedWriteBacks == afterQuiet.skippedWriteBacks, "persistent tables: " + mode + "the switch did not bring back the write back of every stamp record");
+    }
+
+    if (!fromStorage && !naive && !verifyAll) {
+        constexpr std::array<std::uint32_t, 4> LowerMaximumLod{0x92u, (2u * 256u) << 12u, 0u, 0u};
+        constexpr std::array<std::uint32_t, 4> ClampBorder{0x1b6u, (4u * 256u) << 12u, 0u, 0u};
+        const auto withSampler = [&](const std::array<std::uint32_t, 4>& words) {
+            std::copy(words.begin(), words.end(), Srt.begin() + 12);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            return Compile(device, block);
+        };
+        DirectSamplerShader = true;
+        const auto checks = [&](const std::array<std::uint32_t, 4>& words, const std::string& what) {
+            const auto program = withSampler(words);
+            const auto before = Graphics::PersistentTableCounted();
+            sample(program, 3, Row(block.Texels(3)), what);
+            const auto after = Graphics::PersistentTableCounted();
+            Require(after.checksDiffered == before.checksDiffered, "persistent tables: " + mode + what + ": a fresh sampler check contradicted a saved one");
+            return std::pair<std::uint64_t, std::uint64_t>{after.checksReused - before.checksReused, after.checksRedone - before.checksRedone};
+        };
+        const auto counted = [&](const std::pair<std::uint64_t, std::uint64_t>& step) { return " (" + std::to_string(step.first) + " reused, " + std::to_string(step.second) + " done again)"; };
+        checks(PointClamp, "a build with the first sampler");
+        auto checked = checks(PointClamp, "the same sampler again");
+        Require(checked.first != 0u && checked.second == 0u, "persistent tables: " + mode + "an unchanged sampler was checked again" + counted(checked));
+        checked = checks(LowerMaximumLod, "a sampler that differs only in its LOD limit");
+        Require(checked.first != 0u && checked.second == 0u, "persistent tables: " + mode + "a sampler the check cannot tell apart was checked again" + counted(checked));
+        checked = checks(ClampBorder, "a border sampler");
+        Require(checked.second != 0u, "persistent tables: " + mode + "a sampler the check reads differently was not checked" + counted(checked));
+        checked = checks(PointClamp, "the first sampler after the border one");
+        Require(checked.first != 0u && checked.second == 0u, "persistent tables: " + mode + "the first sampler's checks were forgotten when another sampler used the table" + counted(checked));
+        checked = checks(ClampBorder, "the border sampler after the first");
+        Require(checked.first != 0u && checked.second == 0u, "persistent tables: " + mode + "the border sampler's checks were not kept" + counted(checked));
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyPersistTables, true);
+        checks(PointClamp, "saved checks verified against fresh ones");
+        checks(ClampBorder, "saved checks of the border sampler verified");
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::VerifyPersistTables, false);
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistSamplerKey, true);
+        checks(PointClamp, "the old key, first sampler");
+        checks(LowerMaximumLod, "the old key, other sampler");
+        checked = checks(PointClamp, "the old key, back to the first sampler");
+        Require(checked.second != 0u, "persistent tables: " + mode + "the switch did not bring back the check after another sampler used the table" + counted(checked));
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistSamplerKey, false);
+        DirectSamplerShader = false;
+        std::fill(Srt.begin() + 12, Srt.begin() + 16, 0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        settle("the builds after the other samplers");
     }
 
     std::vector<std::uint32_t> elsewhere;
