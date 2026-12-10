@@ -268,6 +268,11 @@ struct PersistentTableStats {
     std::uint64_t indexRebuilt = 0;
     std::uint64_t indexAvoided = 0;
     std::uint64_t indexMismatched = 0;
+    std::uint64_t reuseBuilds = 0;
+    std::uint64_t reuseWhole = 0;
+    std::uint64_t reuseStamped = 0;
+    std::uint64_t writeBacks = 0;
+    std::uint64_t skippedWriteBacks = 0;
 };
 PersistentTableStats PersistentTableCounted();
 void SetPersistentTableMinimumEntriesForTest(std::uint32_t entries);

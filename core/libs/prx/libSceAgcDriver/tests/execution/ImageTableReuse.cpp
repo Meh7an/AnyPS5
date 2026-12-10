@@ -1187,6 +1187,17 @@ bool RunPersistentTables(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     if (!naive && !verifyAll) Require(step.resolved[static_cast<std::size_t>(Graphics::PersistentTableMiss::New)] == Records, "persistent tables: " + mode + "the first build did not resolve every entry as new (" + PersistentText(step) + ")");
     settle("the builds after the first");
 
+    if (!fromStorage && !naive && !verifyAll) {
+        const auto beforeQuiet = Graphics::PersistentTableCounted();
+        sample(result, 3, Row(block.Texels(3)), "a quiet build that leaves its records as they are");
+        const auto afterQuiet = Graphics::PersistentTableCounted();
+        Require(afterQuiet.skippedWriteBacks > beforeQuiet.skippedWriteBacks && afterQuiet.writeBacks == beforeQuiet.writeBacks, "persistent tables: " + mode + "a quiet build wrote stamp records back again (" + std::to_string(afterQuiet.writeBacks - beforeQuiet.writeBacks) + " written, " + std::to_string(afterQuiet.skippedWriteBacks - beforeQuiet.skippedWriteBacks) + " left as they were)");
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistWriteBackSkip, true);
+        sample(result, 3, Row(block.Texels(3)), "a quiet build that writes every record back");
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistWriteBackSkip, false);
+        const auto afterAll = Graphics::PersistentTableCounted();
+        Require(afterAll.writeBacks > afterQuiet.writeBacks && afterAll.skippedWriteBacks == afterQuiet.skippedWriteBacks, "persistent tables: " + mode + "the switch did not bring back the write back of every stamp record");
+    }
 
     std::vector<std::uint32_t> elsewhere;
     const auto beforeThread = Graphics::PersistentTableCounted();

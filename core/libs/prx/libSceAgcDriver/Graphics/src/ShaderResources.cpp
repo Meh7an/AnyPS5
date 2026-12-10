@@ -4512,7 +4512,20 @@ constexpr std::size_t PersistentPhaseCount = static_cast<std::size_t>(Persistent
 constexpr std::array<const char*, PersistentPhaseCount> PersistentPhaseNames{"layout", "sweep", "plan", "cache and pending checks", "element loop", "publish"};
 constexpr std::array<const char*, PersistentMissCount> PersistentMissNames{"no record", "named by a write event", "texture ended", "cache entry gone", "proof refused", "pending write landed", "verify sample"};
 
+enum class ReusePart : std::size_t { Layout, TableState, Claim, DepthReleases, Imports, DepthSurfaces, StorageMade, NoOverflow, NoPendingWrite, Count };
+constexpr std::size_t ReusePartCount = static_cast<std::size_t>(ReusePart::Count);
+constexpr std::array<const char*, ReusePartCount> ReusePartNames{"layout", "table state", "multisample claims", "depth surface releases", "host imports", "depth surfaces", "storage images made", "no event overflow", "no pending CPU write"};
+
 struct PersistentCounters {
+    std::atomic<std::uint64_t> reuseBuilds{0};
+    std::atomic<std::uint64_t> reuseEntries{0};
+    std::array<std::atomic<std::uint64_t>, ReusePartCount> reuseHeld{};
+    std::atomic<std::uint64_t> reuseWhole{0};
+    std::atomic<std::uint64_t> reuseWholeEntries{0};
+    std::atomic<std::uint64_t> reuseStamped{0};
+    std::atomic<std::uint64_t> reuseStampedEntries{0};
+    std::atomic<std::uint64_t> writeBacks{0};
+    std::atomic<std::uint64_t> skippedWriteBacks{0};
     std::atomic<std::uint64_t> builds{0};
     std::atomic<std::uint64_t> entries{0};
     std::array<std::atomic<std::uint64_t>, 3> served{};
@@ -4624,7 +4637,52 @@ struct PersistentStore {
         std::vector<IndexedRecord> records;
     };
     ElementIndex index;
+    struct BuildState {
+        std::shared_ptr<const void> layout;
+        TableState table;
+        std::uint64_t claim = 0;
+        std::uint64_t depthReleases = 0;
+        std::uint64_t imports = 0;
+        std::uint64_t depthSurfaces = 0;
+        std::uint64_t storageMade = 0;
+        std::uint64_t everything = 0;
+    };
+    BuildState previous;
 };
+
+void NotePersistentReuse(PersistentStore& store, PersistentStore::BuildState current, std::uint64_t entries, bool pendingWrites) {
+    if (current.layout == nullptr) return;
+    const auto& previous = store.previous;
+    if (previous.layout != nullptr) {
+        std::array<bool, ReusePartCount> held{};
+        const auto hold = [&](ReusePart part, bool value) { held[static_cast<std::size_t>(part)] = value; };
+        const auto holds = [&](ReusePart part) { return held[static_cast<std::size_t>(part)]; };
+        hold(ReusePart::Layout, current.layout == previous.layout);
+        hold(ReusePart::TableState, current.table == previous.table);
+        hold(ReusePart::Claim, current.claim == previous.claim);
+        hold(ReusePart::DepthReleases, current.depthReleases == previous.depthReleases);
+        hold(ReusePart::Imports, current.imports == previous.imports);
+        hold(ReusePart::DepthSurfaces, current.depthSurfaces == previous.depthSurfaces);
+        hold(ReusePart::StorageMade, current.storageMade == previous.storageMade);
+        hold(ReusePart::NoOverflow, current.everything == previous.everything);
+        hold(ReusePart::NoPendingWrite, !pendingWrites);
+        auto& counts = PersistentCounts();
+        counts.reuseBuilds.fetch_add(1, std::memory_order_relaxed);
+        counts.reuseEntries.fetch_add(entries, std::memory_order_relaxed);
+        for (std::size_t part = 0; part < ReusePartCount; ++part) {
+            if (held[part]) counts.reuseHeld[part].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (std::all_of(held.begin(), held.end(), [](bool value) { return value; })) {
+            counts.reuseWhole.fetch_add(1, std::memory_order_relaxed);
+            counts.reuseWholeEntries.fetch_add(entries, std::memory_order_relaxed);
+        }
+        if (holds(ReusePart::Layout) && holds(ReusePart::Imports) && holds(ReusePart::DepthSurfaces) && holds(ReusePart::NoOverflow) && holds(ReusePart::NoPendingWrite)) {
+            counts.reuseStamped.fetch_add(1, std::memory_order_relaxed);
+            counts.reuseStampedEntries.fetch_add(entries, std::memory_order_relaxed);
+        }
+    }
+    store.previous = std::move(current);
+}
 
 struct PersistentStores {
     std::mutex mutex;
@@ -4834,6 +4892,10 @@ void reportPersistentTables() {
     for (std::size_t why = 0; why < PersistentMissCount; ++why) missed += std::string(" ") + PersistentMissNames[why] + " " + std::to_string(count(counts.resolved[why])) + ";";
     std::string phases;
     for (std::size_t phase = 0; phase < PersistentPhaseCount; ++phase) phases += std::string(" ") + PersistentPhaseNames[phase] + " " + std::to_string(count(counts.phaseNanoseconds[phase]) / 1000000u) + " ms;";
+    std::string held;
+    for (std::size_t part = 0; part < ReusePartCount; ++part) held += std::string(" ") + ReusePartNames[part] + " " + std::to_string(count(counts.reuseHeld[part])) + ";";
+    AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] stamp records written back after a build: %llu, left as they were %llu\n", count(counts.writeBacks), count(counts.skippedWriteBacks));
+    AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] builds after another build of the same table: %llu (%llu entries); unchanged since it:%s all of these %llu builds (%llu entries); all that stamp records need %llu builds (%llu entries)\n", count(counts.reuseBuilds), count(counts.reuseEntries), held.c_str(), count(counts.reuseWhole), count(counts.reuseWholeEntries), count(counts.reuseStamped), count(counts.reuseStampedEntries));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] tables of %u or more entries, since the start: %llu builds, %llu entries; served from records: stamped %llu, compared %llu, views %llu; resolved:%s not recordable %llu; records made %llu (refused at publish %llu, of them over shared pages %llu; views that left their view %llu, views over an image the lookup would not choose by key %llu), held %llu (%llu MiB of %llu), evicted %llu, stores dropped %llu; write events naming records %llu, overflows %llu; sweeps %llu, of new ranges only %llu (failed spans %llu); verify: %llu checked, %llu mismatched (%llu of them with the newest write stamp made during the build); layout memo: %llu hits, %llu misses, %llu evicted, %llu verified, %llu mismatched; record index: %llu builds used it (%llu finds avoided), %llu rebuilt, %llu mismatched; time %.0f ms, by phase:%s\n", PersistentMinimumEntries(), count(counts.builds), count(counts.entries), count(counts.served[0]), count(counts.served[1]), count(counts.served[2]), missed.c_str(), count(counts.unrecorded), count(counts.recordsMade), count(counts.recordsRefused), count(counts.sharedRefused), count(counts.unstableViews), count(counts.offKeyViews), count(counts.records), count(counts.bytes) >> 20u, static_cast<unsigned long long>(PersistentByteCap() >> 20u), count(counts.evicted), count(counts.storesDropped), count(counts.named), count(counts.overflows), count(counts.sweeps), count(counts.addedSweeps), count(counts.sweepFailures), count(counts.verified), count(counts.mismatched), count(counts.mismatchedDuring), count(counts.layoutHits), count(counts.layoutMisses), count(counts.layoutEvicted), count(counts.layoutVerified), count(counts.layoutMismatched), count(counts.indexUsed), count(counts.indexAvoided), count(counts.indexRebuilt), count(counts.indexMismatched), static_cast<double>(counts.nanoseconds.load(std::memory_order_relaxed)) / 1e6, phases.c_str());
 }
 
@@ -10071,8 +10133,11 @@ void ShaderResources::resolveImageTables() {
                 std::uint64_t cacheErasures = std::numeric_limits<std::uint64_t>::max();
                 std::list<CachedTexture>::iterator cached{};
                 std::string boundMessage;
+                PersistentRecord* record = nullptr;
+                std::uint64_t recordedCacheErasures = std::numeric_limits<std::uint64_t>::max();
             };
             std::vector<Planned> planned(binding.count);
+            std::uint64_t plannedErasures = 0;
             ReusedTable synth;
             std::size_t compares = 0;
             const auto claimSerial = MultisampleClaimSerial();
@@ -10090,6 +10155,7 @@ void ShaderResources::resolveImageTables() {
             {
                 std::lock_guard lock(store.mutex);
                 ProcessPersistentBumps(store);
+                NotePersistentReuse(store, {layoutIdentity, state, claimSerial, releasedSerial, imports, depthSerial, storageCreated, store.everything}, binding.count, AnyPendingCpuWrites(context));
                 const bool viewsAllowed = viewProof;
                 const auto use = ++store.uses;
                 const bool useIndex = layoutIdentity != nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoPersistRecordIndex);
@@ -10167,7 +10233,9 @@ void ShaderResources::resolveImageTables() {
                         entry.stamp = record.stamp;
                         entry.cacheErasures = record.cacheErasures;
                         entry.cached = record.cached;
-                        entry.verify = verify && (element + build) % persistentVerifyRotation.load(std::memory_order_relaxed) == 0;
+                        entry.record = found;
+                        entry.recordedCacheErasures = record.cacheErasures;
+                        entry.verify = verify &&(element + build) % persistentVerifyRotation.load(std::memory_order_relaxed) == 0;
                     } else if (record.kind == PersistentKind::Compared) {
                         if (!compareSkip || !serialsHeld) {
                             entry.refusal = PersistOutcome::ComparedGate;
@@ -10222,6 +10290,7 @@ void ShaderResources::resolveImageTables() {
                     index.insertions = store.insertions;
                     persistent.indexAvoided.fetch_add(avoided, std::memory_order_relaxed);
                 }
+                plannedErasures = store.erasures;
             }
             mark(PersistentPhase::Plan);
             const auto demote = [&](std::uint32_t element, PersistentMiss why, PersistOutcome refusal = PersistOutcome::Other) {
@@ -10573,6 +10642,9 @@ void ShaderResources::resolveImageTables() {
                     found->second.bindKnown = true;
                     found->second.boundMessage = std::move(message);
                 }
+                const bool skipWriteBacks = !RuntimeSwitches::Set(RuntimeSwitch::NoPersistWriteBackSkip);
+                std::uint64_t writeBacks = 0;
+                std::uint64_t skippedWriteBacks = 0;
                 for (std::uint32_t element = 0; element < binding.count; ++element) {
                     const auto& entry = planned[element];
                     if (entry.plan == Plan::View) {
@@ -10589,13 +10661,24 @@ void ShaderResources::resolveImageTables() {
                         continue;
                     }
                     if (entry.plan != Plan::Stamped) continue;
-                    const auto found = store.records.find(keyOf(element));
-                    if (found == store.records.end()) continue;
-                    found->second.cacheErasures = entry.cacheErasures;
-                    found->second.cached = entry.cached;
-                    if (entry.depthChecked) found->second.depthSerial = depthSerial;
-                    if (entry.importsChecked) found->second.imports = imports;
+                    if (skipWriteBacks && entry.cacheErasures == entry.recordedCacheErasures && !entry.depthChecked && !entry.importsChecked) {
+                        ++skippedWriteBacks;
+                        continue;
+                    }
+                    auto* record = skipWriteBacks && store.erasures == plannedErasures ? entry.record : nullptr;
+                    if (record == nullptr) {
+                        const auto found = store.records.find(keyOf(element));
+                        if (found == store.records.end()) continue;
+                        record = &found->second;
+                    }
+                    ++writeBacks;
+                    record->cacheErasures = entry.cacheErasures;
+                    record->cached = entry.cached;
+                    if (entry.depthChecked) record->depthSerial = depthSerial;
+                    if (entry.importsChecked) record->imports = imports;
                 }
+                counts.writeBacks.fetch_add(writeBacks, std::memory_order_relaxed);
+                counts.skippedWriteBacks.fetch_add(skippedWriteBacks, std::memory_order_relaxed);
                 if (!newRanges.empty()) {
                     ++store.publishes;
                     for (const auto& range : newRanges) store.added.emplace_back(store.publishes, range);
@@ -11271,6 +11354,11 @@ PersistentTableStats PersistentTableCounted() {
     stats.indexRebuilt = load(counts.indexRebuilt);
     stats.indexAvoided = load(counts.indexAvoided);
     stats.indexMismatched = load(counts.indexMismatched);
+    stats.reuseBuilds = load(counts.reuseBuilds);
+    stats.reuseWhole = load(counts.reuseWhole);
+    stats.reuseStamped = load(counts.reuseStamped);
+    stats.writeBacks = load(counts.writeBacks);
+    stats.skippedWriteBacks = load(counts.skippedWriteBacks);
     return stats;
 }
 

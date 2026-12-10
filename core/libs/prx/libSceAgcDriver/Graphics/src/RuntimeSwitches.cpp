@@ -62,6 +62,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_PERSIST_RELAXED_VIEWS",
     "APS5_NO_SHARED_LAYOUT_MEMO",
     "APS5_NO_PERSIST_RECORD_INDEX",
+    "APS5_NO_PERSIST_WRITE_BACK_SKIP",
 };
 
 struct SwitchValues {
@@ -112,6 +113,7 @@ struct SwitchValues {
             std::getenv("APS5_PERSIST_RELAXED_VIEWS") != nullptr,
             std::getenv("APS5_NO_SHARED_LAYOUT_MEMO") != nullptr,
             std::getenv("APS5_NO_PERSIST_RECORD_INDEX") != nullptr,
+            std::getenv("APS5_NO_PERSIST_WRITE_BACK_SKIP") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

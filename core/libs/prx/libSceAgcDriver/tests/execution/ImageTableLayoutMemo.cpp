@@ -254,9 +254,12 @@ void RunScenario(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::
     const std::uint32_t spare = Records + 2;
     SetRecord(block, 1, block.Texels(spare), Wide);
     const auto moved = Compile(device, block);
+    const auto beforeMoved = AgcDriver::Graphics::PersistentTableCounted();
     Require(Dispatch(device, moved, 1) == Row(block.Texels(spare), Wide), "image table layout memo: " + mode + "a record pointed at another texture still borrowed from its old family");
+    const auto afterMoved = AgcDriver::Graphics::PersistentTableCounted();
+    if (persistent && !memoOff) Require(afterMoved.reuseBuilds > beforeMoved.reuseBuilds && afterMoved.reuseStamped == beforeMoved.reuseStamped, "image table layout memo: a build of a table with a changed record counted as one the last build could serve");
     Require(Dispatch(device, moved, 0) == Row(wide.data(), Wide), "image table layout memo: " + mode + "the record left alone in its family sampled the wrong texels");
-    const auto afterMove = MemoNow();
+    if (persistent && !memoOff) Require(AgcDriver::Graphics::PersistentTableCounted().reuseStamped > afterMoved.reuseStamped, "image table layout memo: the same table built again did not count as one the last build could serve");    const auto afterMove = MemoNow();
 
     const std::uint32_t otherSpare = Records + 3;
     SetRecord(block, 9, block.Texels(otherSpare), Wide);
