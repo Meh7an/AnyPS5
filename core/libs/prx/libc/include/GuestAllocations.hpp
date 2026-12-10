@@ -1,8 +1,11 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTALLOCATIONS_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTALLOCATIONS_HPP
 
+#include <algorithm>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <functional>
 #include <mutex>
@@ -27,15 +30,130 @@ struct Range {
     bool HostWritable() const noexcept { return writable || gpuWritable; }
 };
 
+class RangeList {
+public:
+    using Element = std::shared_ptr<const Range>;
+    using Block = std::vector<Element>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = Element;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const Element*;
+        using reference = const Element&;
+
+        const_iterator() = default;
+
+        reference operator*() const { return *element; }
+        pointer operator->() const { return element; }
+        reference operator[](difference_type offset) const { return (*list)[static_cast<std::size_t>(position + offset)]; }
+        const_iterator& operator++() {
+            ++position;
+            if (++element == last) seek();
+            return *this;
+        }
+        const_iterator operator++(int) {
+            auto before = *this;
+            ++*this;
+            return before;
+        }
+        const_iterator& operator--() {
+            --position;
+            if (element == first) seek();
+            else --element;
+            return *this;
+        }
+        const_iterator operator--(int) {
+            auto before = *this;
+            --*this;
+            return before;
+        }
+        const_iterator& operator+=(difference_type offset) {
+            position += offset;
+            if (offset >= first - element && offset < last - element) element += offset;
+            else seek();
+            return *this;
+        }
+        const_iterator& operator-=(difference_type offset) { return *this += -offset; }
+        friend const_iterator operator+(const_iterator from, difference_type offset) { return from += offset; }
+        friend const_iterator operator+(difference_type offset, const_iterator from) { return from += offset; }
+        friend const_iterator operator-(const_iterator from, difference_type offset) { return from -= offset; }
+        friend difference_type operator-(const const_iterator& left, const const_iterator& right) { return left.position - right.position; }
+        friend bool operator==(const const_iterator& left, const const_iterator& right) { return left.position == right.position; }
+        friend std::strong_ordering operator<=>(const const_iterator& left, const const_iterator& right) { return left.position <=> right.position; }
+
+    private:
+        friend class RangeList;
+
+        const_iterator(const RangeList* list, difference_type position) : list(list), position(position) { seek(); }
+
+        void seek() {
+            if (position < 0 || static_cast<std::size_t>(position) >= list->count) {
+                element = first = last = nullptr;
+                return;
+            }
+            const auto at = static_cast<std::size_t>(position);
+            const auto block = list->blockOf(at);
+            first = list->blocks[block]->data();
+            last = first + list->blocks[block]->size();
+            element = first + (at - list->starts[block]);
+        }
+
+        const RangeList* list = nullptr;
+        difference_type position = 0;
+        const Element* element = nullptr;
+        const Element* first = nullptr;
+        const Element* last = nullptr;
+    };
+
+    RangeList() = default;
+    explicit RangeList(Block ranges) {
+        if (!ranges.empty()) append(std::make_shared<const Block>(std::move(ranges)));
+    }
+    explicit RangeList(std::vector<std::shared_ptr<const Block>> parts) {
+        blocks.reserve(parts.size());
+        starts.reserve(parts.size());
+        for (auto& part : parts) append(std::move(part));
+    }
+
+    const_iterator begin() const { return {this, 0}; }
+    const_iterator end() const { return {this, static_cast<std::ptrdiff_t>(count)}; }
+    std::size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    const Element& operator[](std::size_t index) const {
+        const auto block = blockOf(index);
+        return (*blocks[block])[index - starts[block]];
+    }
+    const Element& front() const { return blocks.front()->front(); }
+    const Element& back() const { return blocks.back()->back(); }
+
+private:
+    void append(std::shared_ptr<const Block> block) {
+        if (block == nullptr || block->empty()) return;
+        starts.push_back(count);
+        count += block->size();
+        blocks.push_back(std::move(block));
+    }
+
+    std::size_t blockOf(std::size_t index) const {
+        return static_cast<std::size_t>(std::upper_bound(starts.begin(), starts.end(), index) - starts.begin()) - 1;
+    }
+
+    std::vector<std::shared_ptr<const Block>> blocks;
+    std::vector<std::size_t> starts;
+    std::size_t count = 0;
+};
+
 class Lease {
 public:
     using Ranges = std::vector<std::shared_ptr<const Range>>;
     using value_type = Ranges::value_type;
-    using const_iterator = Ranges::const_iterator;
+    using const_iterator = RangeList::const_iterator;
     using iterator = const_iterator;
 
     Lease() = default;
-    explicit Lease(std::shared_ptr<const Ranges> ranges) : ranges(std::move(ranges)) {}
+    explicit Lease(std::shared_ptr<const RangeList> ranges) : ranges(std::move(ranges)) {}
 
     const_iterator begin() const { return held().begin(); }
     const_iterator end() const { return held().end(); }
@@ -45,15 +163,15 @@ public:
     const value_type& front() const { return held().front(); }
     const value_type& back() const { return held().back(); }
     void clear() { ranges.reset(); }
-    const std::shared_ptr<const Ranges>& Snapshot() const { return ranges; }
+    const std::shared_ptr<const RangeList>& Snapshot() const { return ranges; }
 
 private:
-    const Ranges& held() const {
-        static const Ranges none;
+    const RangeList& held() const {
+        static const RangeList none;
         return ranges != nullptr ? *ranges : none;
     }
 
-    std::shared_ptr<const Ranges> ranges;
+    std::shared_ptr<const RangeList> ranges;
 };
 using Mapped = std::vector<std::weak_ptr<const Range>>;
 
