@@ -9765,6 +9765,54 @@ std::size_t ProveTableViews(const Context& context, ReusedTable& table, std::vec
 
 }
 
+enum class PersistPlan : std::uint8_t { Resolve, Stamped, Compared, View };
+
+struct PlannedEntry {
+    PersistPlan plan = PersistPlan::Resolve;
+    PersistentMiss miss = PersistentMiss::New;
+    bool recorded = false;
+    bool verify = false;
+    bool depthChecked = false;
+    bool importsChecked = false;
+    bool viewCreated = false;
+    bool epochMoved = false;
+    bool bindKnown = false;
+    PersistOutcome refusal = PersistOutcome::Other;
+    std::shared_ptr<Texture> texture;
+    TextureKey key{};
+    GuestTextureResource resource{};
+    std::uint64_t guestBytes = 0;
+    bool firstLayer = false;
+    std::uint64_t stamp = 0;
+    std::uint64_t cacheErasures = std::numeric_limits<std::uint64_t>::max();
+    std::list<CachedTexture>::iterator cached{};
+    std::string boundMessage;
+    PersistentRecord* record = nullptr;
+    std::uint64_t recordedCacheErasures = std::numeric_limits<std::uint64_t>::max();
+};
+
+struct PersistScratch {
+    static constexpr std::size_t KeptEntries = 131072;
+
+    std::vector<PlannedEntry> planned;
+    std::vector<ReusedTableElement> views;
+    std::vector<std::uint32_t> usedViews;
+    std::vector<std::shared_ptr<Texture>> proved;
+
+    void clear() {
+        if (planned.capacity() > KeptEntries || views.capacity() > KeptEntries) {
+            *this = {};
+            return;
+        }
+        planned.clear();
+        for (const auto element : usedViews) views[element] = ReusedTableElement{};
+        usedViews.clear();
+        proved.clear();
+    }
+};
+
+struct PersistScratchTag {};
+
 void ShaderResources::resolveImageTables() {
     const auto none = [](const std::array<std::size_t, 2>& set) { return set[0] == std::numeric_limits<std::size_t>::max() && set[1] == std::numeric_limits<std::size_t>::max(); };
     if (none(tableBindings) && none(storageTableBindings)) return;
@@ -10163,33 +10211,23 @@ void ShaderResources::resolveImageTables() {
                 NotePersistentSwept(store, state.epoch, publishes);
             }
             mark(PersistentPhase::Sweep);
-            enum class Plan : std::uint8_t { Resolve, Stamped, Compared, View };
-            struct Planned {
-                Plan plan = Plan::Resolve;
-                PersistentMiss miss = PersistentMiss::New;
-                bool recorded = false;
-                bool verify = false;
-                bool depthChecked = false;
-                bool importsChecked = false;
-                bool viewCreated = false;
-                bool epochMoved = false;
-                bool bindKnown = false;
-                PersistOutcome refusal = PersistOutcome::Other;
-                std::shared_ptr<Texture> texture;
-                TextureKey key{};
-                GuestTextureResource resource{};
-                std::uint64_t guestBytes = 0;
-                bool firstLayer = false;
-                std::uint64_t stamp = 0;
-                std::uint64_t cacheErasures = std::numeric_limits<std::uint64_t>::max();
-                std::list<CachedTexture>::iterator cached{};
-                std::string boundMessage;
-                PersistentRecord* record = nullptr;
-                std::uint64_t recordedCacheErasures = std::numeric_limits<std::uint64_t>::max();
-            };
-            std::vector<Planned> planned(binding.count);
+            using Plan = PersistPlan;
+            std::optional<AgcDriver::ExclusiveScratch<PersistScratch, PersistScratchTag>> reusedScratch;
+            PersistScratch freshScratch;
+            if (!RuntimeSwitches::Set(RuntimeSwitch::NoPersistScratchReuse)) reusedScratch.emplace();
+            PersistScratch& scratch = reusedScratch ? **reusedScratch : freshScratch;
+            auto& planned = scratch.planned;
+            planned.resize(binding.count);
             std::uint64_t plannedErasures = 0;
             ReusedTable synth;
+            struct ViewLoan {
+                std::vector<ReusedTableElement>& lent;
+                std::vector<ReusedTableElement>& home;
+                bool taken = false;
+                ~ViewLoan() {
+                    if (taken) lent.swap(home);
+                }
+            } loan{synth.elements, scratch.views};
             std::size_t compares = 0;
             const auto claimSerial = MultisampleClaimSerial();
             const auto releasedSerial = DepthSurfacesReleased();
@@ -10200,7 +10238,12 @@ void ShaderResources::resolveImageTables() {
             const auto planGeneration = GuestMemory::SubscriptionGeneration(*content);
             const bool strictViews = !RuntimeSwitches::Set(RuntimeSwitch::RelaxPersistViews);
             const auto synthElement = [&](std::uint32_t element) -> ReusedTableElement& {
-                if (synth.elements.empty()) synth.elements.resize(binding.count);
+                if (!loan.taken) {
+                    scratch.views.resize(binding.count);
+                    synth.elements.swap(scratch.views);
+                    loan.taken = true;
+                }
+                scratch.usedViews.push_back(element);
                 return synth.elements[element];
             };
             {
@@ -10390,7 +10433,7 @@ void ShaderResources::resolveImageTables() {
                 if (entry.plan == Plan::Stamped && entry.verify) entry.plan = Plan::Resolve;
             }
             mark(PersistentPhase::Checks);
-            std::vector<std::shared_ptr<Texture>> proved;
+            auto& proved = scratch.proved;
             if (synth.views != 0) {
                 std::size_t nested = 0;
                 if (const auto dropped = DropSameBaseViews(synth.elements, nested); dropped != 0) TableCounts().viewsOverlapping.fetch_add(dropped, std::memory_order_relaxed);
@@ -10548,7 +10591,7 @@ void ShaderResources::resolveImageTables() {
                     ++served[static_cast<std::size_t>(PersistentKind::Stamped)];
                     if (logKept) logLookup({entry.texture.get(), entry.resource, entry.guestBytes, DccKeys::Uncompressed, entry.stamp, nullptr});
                     if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, entry.resource);
-                    bindKept(element, words, entry.texture, entry.resource, entry.guestBytes, entry.firstLayer);
+                    bindKept(element, words, std::move(entry.texture), entry.resource, entry.guestBytes, entry.firstLayer);
                     continue;
                 }
                 if (entry.plan != Plan::Resolve) {

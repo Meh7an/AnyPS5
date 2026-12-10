@@ -57,6 +57,7 @@ enum class RuntimeSwitch : std::size_t {
     NoPersistRecordIndex,
     NoPersistWriteBackSkip,
     NoPersistSamplerKey,
+    NoPersistScratchReuse,
     Count,
 };
 

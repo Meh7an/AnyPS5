@@ -1254,6 +1254,15 @@ bool RunPersistentTables(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
         settle("the builds after the other samplers");
     }
 
+    if (!naive && !verifyAll) {
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistScratchReuse, true);
+        sample(result, 3, Row(block.Texels(3)), "a build with new work arrays");
+        Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPersistScratchReuse, false);
+        const auto reused = sample(result, 5, Row(block.Texels(5)), "a build with the thread's work arrays");
+        const auto again = sample(result, 7, Row(block.Texels(7)), "a second build with the thread's work arrays");
+        Require(PersistentServed(again) == PersistentServed(reused) && PersistentResolved(again) == PersistentResolved(reused), "persistent tables: " + mode + "reused work arrays changed what a quiet build served (" + PersistentText(again) + " after " + PersistentText(reused) + ")");
+    }
+
     std::vector<std::uint32_t> elsewhere;
     const auto beforeThread = Graphics::PersistentTableCounted();
     std::thread other([&] {
