@@ -62,6 +62,10 @@ struct ImageTableReuseCounts {
     std::uint64_t resolutions = 0;
     std::uint64_t resolutionsShared = 0;
     std::uint64_t resolutionCalls = 0;
+    std::uint64_t decodes = 0;
+    std::uint64_t decodesShared = 0;
+    std::uint64_t columnHits = 0;
+    std::uint64_t columnInsertions = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -98,6 +102,7 @@ public:
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
+    static void DropIrStorage(IrResourcePlan& plan);
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
     static std::uint64_t SpecializationNanoseconds();
     static ImageTableReuseCounts TableReuse();

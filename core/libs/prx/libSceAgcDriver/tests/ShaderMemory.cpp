@@ -56,6 +56,7 @@
 #include <stdexcept>
 #include <span>
 #include <atomic>
+#include <barrier>
 #include <functional>
 #include <new>
 #include <chrono>
@@ -1230,8 +1231,8 @@ void verifyPlanRetentionChains() {
         code.insert(code.end(), {0x34141482u, 0xe0301000u, 0x80060b0au, 0xbf8c0000u, 0x7e28050bu, 0xf4000540u, 0x28000000u, 0xf4080700u, 0xfa000020u, 0xbf8c0000u, 0xbf078015u, 0xbf840002u, 0xe0700000u, 0x80070000u, 0xbf810000u});
         const std::array<std::uint32_t, 2> userData{0x10000u, 0u};
         const auto plan = GetResourcePlan(FrontendRequest(code, userData));
-        kept.push_back(plan->valueStorage.Size());
-        conditions.push_back(static_cast<std::size_t>(std::ranges::count_if(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })));
+        kept.push_back(!plan->compact.values.empty() ? plan->compact.values.size() : plan->valueStorage.Size());
+        conditions.push_back(!plan->compact.values.empty() ? static_cast<std::size_t>(std::ranges::count_if(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; })) : static_cast<std::size_t>(std::ranges::count_if(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })));
     }
     require(conditions.front() != 0u, "plan retention: the program's plan keeps no branch condition, so the test does not reach the condition's values");
     require(kept[0] == kept[1] && kept[1] == kept[2], ("plan retention: the plan keeps " + std::to_string(kept[0]) + ", " + std::to_string(kept[1]) + " and " + std::to_string(kept[2]) + " values for vector chains of 1, 16 and 64 steps before the scalar load its branch condition reads; it must keep only what the condition's evaluation can reach").c_str());
@@ -3351,7 +3352,7 @@ void verifyLaneMaskGuardedDescriptorSources() {
     fill(invalid, Zero);
     const auto plan = GetResourcePlan(request);
     require(plan->info.images.size() == 1u && plan->info.samplers.size() == 1u, "lane-mask guarded sources: the image and its sampler were not planned");
-    require(!plan->controlFlow.empty() && std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; }), "lane-mask guarded sources: the VCC branch around the image kept no condition");
+    require(!plan->controlFlow.empty() && (!plan->compact.values.empty() ? std::ranges::any_of(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; }) : std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })), "lane-mask guarded sources: the VCC branch around the image kept no condition");
     for (const auto mode : {Zero, NegativeZero}) {
         fill(invalid, mode);
         AgcDriver::ShaderMemory memory({});
@@ -3414,7 +3415,7 @@ void verifyExecGuardedDescriptorSources() {
     fill(invalid, 0u);
     const auto plan = GetResourcePlan(request);
     require(plan->info.images.size() == 1u && plan->info.samplers.size() == 1u, "exec guarded sources: the image and its sampler were not planned");
-    require(!plan->controlFlow.empty() && std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; }), "exec guarded sources: the EXEC branch around the image kept no condition");
+    require(!plan->controlFlow.empty() && (!plan->compact.values.empty() ? std::ranges::any_of(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; }) : std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })), "exec guarded sources: the EXEC branch around the image kept no condition");
     {
         fill(invalid, 0u);
         AgcDriver::ShaderMemory memory({});
@@ -5309,48 +5310,6 @@ void verifyTableDecodeMemoGuestMode() {
     std::cout << "table decode memo guest mode passed\n";
 }
 
-void verifyTableDecodeMemoShared() {
-    using namespace ShaderRecompiler;
-    const GuestShaderMode rdna(false);
-    const auto shader = [](bool depthCompare, std::uint32_t source, std::uint32_t firstUsePc) {
-        ImageResource image;
-        image.resourceClass = ImageResourceClass::Sampled;
-        image.dimension = RdnaImageDimension::Dim2D;
-        image.numericClass = IrTextureNumericClass::Float;
-        image.read = true;
-        image.depthCompare = depthCompare;
-        image.source = source;
-        image.firstUsePc = firstUsePc;
-        image.table = 0u;
-        image.tableOperation = TableOperation::Supported;
-        ShaderInfo info;
-        info.images.push_back(image);
-        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
-        return info;
-    };
-    const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), static_cast<std::uint32_t>(ImageType::Color1D)), 8u, 0xffu};
-    ImageTableColumnSnapshot column;
-    column.base = 0x200000u;
-    column.size = 32u;
-    column.records = 1u;
-    column.keys = 1u;
-    column.codes = SharedValues<std::uint32_t>({0u});
-    column.words = SharedValues<DescriptorValue>({words});
-    column.resourceViews.push_back({0u, SharedValues<DescriptorValue>({words}), {}});
-    ResourceSnapshot snapshot;
-    snapshot.tables.tables.push_back(column);
-    const auto compare = shader(true, 0u, 0x100u);
-    const auto moved = shader(true, 3u, 0x480u);
-    const auto plain = shader(false, 0u, 0x100u);
-    const auto fresh = [&](const ShaderInfo& info) { return ResourceMaterializer::ResolveImageTables(info, snapshot); };
-    require(fresh(compare) != fresh(plain), "shared decode memo: the fixture does not tell a depth comparison from a plain sample");
-    require(ResourceMaterializer::ResolveImageTables(compare, snapshot, 0x636f6d7061726531ull) == fresh(compare), "shared decode memo: the first resolution differs from a fresh one");
-    require(ResourceMaterializer::ResolveImageTables(moved, snapshot, 0x6d6f766564000002ull) == fresh(moved), "shared decode memo: an equal image view at another source and pc resolved differently");
-    require(ResourceMaterializer::ResolveImageTables(plain, snapshot, 0x706c61696e000003ull) == fresh(plain), "shared decode memo: an image that differs in a decode field took another shader's decode");
-    require(ResourceMaterializer::ResolveImageTables(compare, snapshot, 0x636f6d7061726531ull) == fresh(compare), "shared decode memo: a repeated resolution differs from a fresh one");
-    std::cout << "table decode memo shared passed\n";
-}
-
 void verifyTableDecodeReasons() {
     using namespace ShaderRecompiler;
     ImageResource image;
@@ -5534,6 +5493,400 @@ void verifySharedImageTableResolutionInputs() {
         require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
     }
     std::cout << "shared image table inputs passed\n";
+}
+
+void verifySharedDecodeMemo() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    const auto makeSnapshot = [](std::uint32_t tableCount, std::uint32_t tableIndex, const DescriptorValue& words) {
+        ResourceSnapshot snapshot;
+        snapshot.tables.tables.resize(tableCount);
+        auto& column = snapshot.tables.tables[tableIndex];
+        column.base = 0x200000u + tableIndex * 0x1000u;
+        column.size = 32u;
+        column.records = 1u;
+        column.keys = 1u;
+        column.codes = SharedValues<std::uint32_t>({0u});
+        column.words = SharedValues<DescriptorValue>({words});
+        return snapshot;
+    };
+    const auto recordFlags = [](const ResolvedImageTables& resolved, std::uint32_t tableIndex) {
+        const auto mapStart = resolved.map.at(Abi::TableHeader(tableIndex) + Abi::TableMapStart);
+        const auto record = resolved.map.at(mapStart);
+        return resolved.map.at(record + Abi::ImageRecordFlags);
+    };
+    {
+        ImageResource firstImage;
+        firstImage.source = 1u;
+        firstImage.firstUsePc = 0x10u;
+        firstImage.resourceClass = ImageResourceClass::Sampled;
+        firstImage.dimension = RdnaImageDimension::Dim2D;
+        firstImage.numericClass = IrTextureNumericClass::Uint;
+        firstImage.read = true;
+        firstImage.table = 0u;
+        firstImage.tableOperation = TableOperation::Supported;
+        ShaderInfo firstInfo;
+        firstInfo.images.push_back(firstImage);
+        firstInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(firstImage));
+
+        ImageResource secondImage = firstImage;
+        secondImage.source = 7u;
+        secondImage.firstUsePc = 0x40u;
+        secondImage.table = 1u;
+        ImageResource unusedImage;
+        unusedImage.resourceClass = ImageResourceClass::Sampled;
+        unusedImage.dimension = RdnaImageDimension::Dim2D;
+        unusedImage.read = true;
+        ShaderInfo secondInfo;
+        secondInfo.images.push_back(unusedImage);
+        secondInfo.images.push_back(secondImage);
+        secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(unusedImage));
+        secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(secondImage));
+
+        const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x210000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        const auto firstSnapshot = makeSnapshot(1u, 0u, words);
+        const auto secondSnapshot = makeSnapshot(2u, 1u, words);
+
+        const auto beforeFirst = ResourceMaterializer::TableReuse();
+        const auto firstResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x6465636f64650001ull);
+        const auto afterFirst = ResourceMaterializer::TableReuse();
+        require(firstResolved.faults == 0u && firstResolved.elements.size() == 1u, "shared decode memo: first shader variant failed to resolve");
+        require(afterFirst.decodes - beforeFirst.decodes == 1u && afterFirst.decodesShared - beforeFirst.decodesShared == 0u, "shared decode memo: first decode did not record a fresh match");
+
+        const auto secondResolved = ResourceMaterializer::ResolveImageTables(secondInfo, secondSnapshot, 0x6465636f64650002ull);
+        const auto afterSecond = ResourceMaterializer::TableReuse();
+        require(secondResolved.faults == 0u && secondResolved.elements.size() == 1u && secondResolved.elements[0].words == words.dwords, "shared decode memo: second shader variant failed to resolve");
+        require(recordFlags(secondResolved, 1u) == recordFlags(firstResolved, 0u), "shared decode memo: second shader variant received a different mode");
+        require(afterSecond.decodes - afterFirst.decodes == 0u && afterSecond.decodesShared - afterFirst.decodesShared == 1u, "shared decode memo: second shader variant with identical interface did not hit the shared decode memo");
+    }
+    {
+        const DescriptorValue srgbWords{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x220000000ull}), static_cast<std::uint32_t>(IrBufferFormat::Format8Srgb), TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, srgbWords);
+        ImageResource plain;
+        plain.resourceClass = ImageResourceClass::Sampled;
+        plain.dimension = RdnaImageDimension::Dim2D;
+        plain.numericClass = IrTextureNumericClass::Float;
+        plain.read = true;
+        plain.table = 0u;
+        plain.tableOperation = TableOperation::Supported;
+        plain.srgbDecodeCompatible = true;
+        plain.srgbDecodeFormats = 0u;
+        ShaderInfo plainInfo;
+        plainInfo.images.push_back(plain);
+        plainInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plain));
+
+        ImageResource srgb = plain;
+        srgb.srgbDecodeFormats = SrgbDecodeBit(IrBufferFormat::Format8Srgb);
+        ShaderInfo srgbInfo;
+        srgbInfo.images.push_back(srgb);
+        srgbInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(srgb));
+
+        ImageResource rejectedSrgb = srgb;
+        rejectedSrgb.srgbDecodeCompatible = false;
+        ShaderInfo rejectedSrgbInfo;
+        rejectedSrgbInfo.images.push_back(rejectedSrgb);
+        rejectedSrgbInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(rejectedSrgb));
+
+        const auto before = ResourceMaterializer::TableReuse();
+        const auto plainResolved = ResourceMaterializer::ResolveImageTables(plainInfo, snapshot, 0x6465636f64650011ull);
+        const auto srgbResolved = ResourceMaterializer::ResolveImageTables(srgbInfo, snapshot, 0x6465636f64650012ull);
+        const auto rejectedResolved = ResourceMaterializer::ResolveImageTables(rejectedSrgbInfo, snapshot, 0x6465636f64650013ull);
+        const auto after = ResourceMaterializer::TableReuse();
+        const auto plainFlags = recordFlags(plainResolved, 0u);
+        const auto srgbFlags = recordFlags(srgbResolved, 0u);
+        const auto rejectedFlags = recordFlags(rejectedResolved, 0u);
+        require(plainResolved.faults == 0u && (plainFlags & Abi::PoisonFlag) == 0u && !plainInfo.runtimeImageModes[0].at(plainFlags >> Abi::ModeShift).srgbDecode, "shared decode memo: non-sRGB interface decoded as sRGB");
+        require(srgbResolved.faults == 0u && (srgbFlags & Abi::PoisonFlag) == 0u && srgbInfo.runtimeImageModes[0].at(srgbFlags >> Abi::ModeShift).srgbDecode, "shared decode memo: sRGB interface collided with non-sRGB interface");
+        require(rejectedResolved.faults == 1u && (rejectedFlags & Abi::PoisonFlag) != 0u && rejectedResolved.poison.at(rejectedFlags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::SrgbUnsupported, "shared decode memo: incompatible sRGB interface collided with compatible sRGB interface");
+        require(after.decodes - before.decodes == 3u && after.decodesShared - before.decodesShared == 0u, "shared decode memo: distinct sRGB interfaces collided in the decode cache");
+    }
+    {
+        const DescriptorValue storageWords{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x230000000ull}), TableFormat8888UNorm, TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, storageWords);
+        ImageResource nonAtomic;
+        nonAtomic.resourceClass = ImageResourceClass::Storage;
+        nonAtomic.dimension = RdnaImageDimension::Dim2D;
+        nonAtomic.numericClass = IrTextureNumericClass::Float;
+        nonAtomic.written = true;
+        nonAtomic.table = 0u;
+        nonAtomic.tableOperation = TableOperation::Supported;
+        ShaderInfo nonAtomicInfo;
+        nonAtomicInfo.images.push_back(nonAtomic);
+        nonAtomicInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(nonAtomic));
+
+        ImageResource atomic = nonAtomic;
+        atomic.atomic = true;
+        atomic.numericClass = IrTextureNumericClass::Uint;
+        ShaderInfo atomicInfo;
+        atomicInfo.images.push_back(atomic);
+        atomicInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(atomic));
+
+        const auto before = ResourceMaterializer::TableReuse();
+        const auto nonAtomicResolved = ResourceMaterializer::ResolveImageTables(nonAtomicInfo, snapshot, 0x6465636f64650021ull);
+        const auto atomicResolved = ResourceMaterializer::ResolveImageTables(atomicInfo, snapshot, 0x6465636f64650022ull);
+        const auto after = ResourceMaterializer::TableReuse();
+        const auto atomicFlags = recordFlags(atomicResolved, 0u);
+        require(nonAtomicResolved.faults == 0u && (recordFlags(nonAtomicResolved, 0u) & Abi::PoisonFlag) == 0u, "shared decode memo: non-atomic storage image failed");
+        require(atomicResolved.faults == 1u && (atomicFlags & Abi::PoisonFlag) != 0u && atomicResolved.poison.at(atomicFlags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::InvalidFormat, "shared decode memo: atomic storage interface collided with non-atomic interface");
+        require(after.decodes - before.decodes == 2u && after.decodesShared - before.decodesShared == 0u, "shared decode memo: atomic and non-atomic interfaces collided in the decode cache");
+    }
+    {
+        const DescriptorValue uintWords{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x240000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, uintWords);
+        ImageResource sampled;
+        sampled.resourceClass = ImageResourceClass::Sampled;
+        sampled.dimension = RdnaImageDimension::Dim2D;
+        sampled.numericClass = IrTextureNumericClass::Uint;
+        sampled.read = true;
+        sampled.table = 0u;
+        sampled.tableOperation = TableOperation::Supported;
+        ShaderInfo sampledInfo;
+        sampledInfo.images.push_back(sampled);
+        sampledInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(sampled));
+
+        ImageResource compare = sampled;
+        compare.depthCompare = true;
+        compare.numericClass = IrTextureNumericClass::Float;
+        ShaderInfo compareInfo;
+        compareInfo.images.push_back(compare);
+        compareInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(compare));
+
+        const auto before = ResourceMaterializer::TableReuse();
+        const auto sampledResolved = ResourceMaterializer::ResolveImageTables(sampledInfo, snapshot, 0x6465636f64650031ull);
+        const auto compareResolved = ResourceMaterializer::ResolveImageTables(compareInfo, snapshot, 0x6465636f64650032ull);
+        const auto after = ResourceMaterializer::TableReuse();
+        const auto compareFlags = recordFlags(compareResolved, 0u);
+        require(sampledResolved.faults == 0u && (recordFlags(sampledResolved, 0u) & Abi::PoisonFlag) == 0u, "shared decode memo: non-compare sampled image failed");
+        require(compareResolved.faults == 1u && (compareFlags & Abi::PoisonFlag) != 0u && compareResolved.poison.at(compareFlags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::NumericClass, "shared decode memo: depthCompare interface collided with non-compare interface");
+        require(after.decodes - before.decodes == 2u && after.decodesShared - before.decodesShared == 0u, "shared decode memo: depthCompare and non-compare interfaces collided in the decode cache");
+    }
+    {
+        const DescriptorValue uintWords{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x250000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, uintWords);
+        ImageResource base;
+        base.resourceClass = ImageResourceClass::Sampled;
+        base.dimension = RdnaImageDimension::Dim2D;
+        base.numericClass = IrTextureNumericClass::Float;
+        base.read = true;
+        base.table = 0u;
+        base.tableOperation = TableOperation::Supported;
+        auto floatMode = base;
+        floatMode.numericClass = IrTextureNumericClass::Float;
+        auto uintMode = base;
+        uintMode.numericClass = IrTextureNumericClass::Uint;
+
+        ShaderInfo firstModesInfo;
+        firstModesInfo.images.push_back(base);
+        firstModesInfo.runtimeImageModes.push_back({floatMode, uintMode});
+
+        ShaderInfo secondModesInfo;
+        secondModesInfo.images.push_back(base);
+        secondModesInfo.runtimeImageModes.push_back({uintMode, floatMode});
+
+        const auto before = ResourceMaterializer::TableReuse();
+        const auto firstResolved = ResourceMaterializer::ResolveImageTables(firstModesInfo, snapshot, 0x6465636f64650041ull);
+        const auto secondResolved = ResourceMaterializer::ResolveImageTables(secondModesInfo, snapshot, 0x6465636f64650042ull);
+        const auto after = ResourceMaterializer::TableReuse();
+        require(firstResolved.faults == 0u && (recordFlags(firstResolved, 0u) >> Abi::ModeShift) == 1u, "shared decode memo: first mode ordering selected wrong mode");
+        require(secondResolved.faults == 0u && (recordFlags(secondResolved, 0u) >> Abi::ModeShift) == 0u, "shared decode memo: distinct mode ordering collided in the decode cache");
+        require(after.decodes - before.decodes == 2u && after.decodesShared - before.decodesShared == 0u, "shared decode memo: distinct mode lists shared a cache entry");
+    }
+    for (const bool atomicField : {false, true}) {
+        ImageResource base;
+        base.resourceClass = atomicField ? ImageResourceClass::Storage : ImageResourceClass::Sampled;
+        base.dimension = RdnaImageDimension::Dim2D;
+        base.numericClass = atomicField ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
+        base.read = true;
+        base.table = 0u;
+        base.tableOperation = TableOperation::Supported;
+        const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x260000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, words);
+        const auto before = ResourceMaterializer::TableReuse();
+        for (const bool enabled : {false, true}) {
+            auto image = base;
+            if (atomicField) image.atomic = enabled;
+            else image.depthCompare = enabled;
+            ShaderInfo info;
+            info.images.push_back(image);
+            info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+            ResourceMaterializer::ResolveImageTables(info, snapshot, 0x6465636f64650050ull + atomicField * 2u + enabled);
+        }
+        const auto after = ResourceMaterializer::TableReuse();
+        require(after.decodes - before.decodes == 2u && after.decodesShared == before.decodesShared, "shared decode memo: isolated interface flag collided");
+    }
+
+}
+
+void verifyColumnDecodeMemo() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Count = 64u;
+    const auto makeColumnSnapshot = [](std::uint32_t tableCount, std::uint32_t tableIndex, const std::vector<DescriptorValue>& words) {
+        ResourceSnapshot snapshot;
+        snapshot.tables.tables.resize(tableCount);
+        auto& column = snapshot.tables.tables[tableIndex];
+        column.base = 0x300000u + tableIndex * 0x1000u;
+        column.size = 32u * static_cast<std::uint64_t>(words.size());
+        column.records = static_cast<std::uint32_t>(words.size());
+        column.keys = static_cast<std::uint32_t>(words.size());
+        std::vector<std::uint32_t> codes(words.size());
+        for (std::uint32_t index = 0; index < words.size(); ++index) codes[index] = index;
+        column.codes = SharedValues<std::uint32_t>(codes);
+        column.words = SharedValues<DescriptorValue>(words);
+        return snapshot;
+    };
+    const auto recordFlags = [](const ResolvedImageTables& resolved, std::uint32_t tableIndex, std::uint32_t key) {
+        const auto mapStart = resolved.map.at(Abi::TableHeader(tableIndex) + Abi::TableMapStart);
+        const auto record = resolved.map.at(mapStart + key);
+        return resolved.map.at(record + Abi::ImageRecordFlags);
+    };
+    std::vector<DescriptorValue> baseWords;
+    baseWords.reserve(Count);
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        baseWords.push_back({TableT(reinterpret_cast<const void*>(std::uintptr_t{0x310000000ull + index * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu});
+    }
+    ImageResource firstImage;
+    firstImage.source = 2u;
+    firstImage.firstUsePc = 0x20u;
+    firstImage.resourceClass = ImageResourceClass::Sampled;
+    firstImage.dimension = RdnaImageDimension::Dim2D;
+    firstImage.numericClass = IrTextureNumericClass::Uint;
+    firstImage.read = true;
+    firstImage.table = 0u;
+    firstImage.tableOperation = TableOperation::Supported;
+    ShaderInfo firstInfo;
+    firstInfo.images.push_back(firstImage);
+    firstInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(firstImage));
+
+    ImageResource secondImage = firstImage;
+    secondImage.source = 9u;
+    secondImage.firstUsePc = 0x80u;
+    secondImage.table = 1u;
+    ImageResource unusedImage;
+    unusedImage.resourceClass = ImageResourceClass::Sampled;
+    unusedImage.dimension = RdnaImageDimension::Dim2D;
+    unusedImage.read = true;
+    ShaderInfo secondInfo;
+    secondInfo.images.push_back(unusedImage);
+    secondInfo.images.push_back(secondImage);
+    secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(unusedImage));
+    secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(secondImage));
+
+    const auto firstSnapshot = makeColumnSnapshot(1u, 0u, baseWords);
+    const auto secondSnapshot = makeColumnSnapshot(2u, 1u, baseWords);
+
+    const auto beforeFirst = ResourceMaterializer::TableReuse();
+    const auto firstResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x636f6c756d6e0001ull);
+    const auto afterFirst = ResourceMaterializer::TableReuse();
+    require(firstResolved.faults == 0u && firstResolved.elements.size() == Count, "column decode memo: first resolution failed");
+    require(afterFirst.decodes - beforeFirst.decodes == Count && afterFirst.columnHits - beforeFirst.columnHits == 0u, "column decode memo: cold column did not decode all entries");
+
+    const auto secondResolved = ResourceMaterializer::ResolveImageTables(secondInfo, secondSnapshot, 0x636f6c756d6e0002ull);
+    const auto afterSecond = ResourceMaterializer::TableReuse();
+    require(secondResolved.faults == 0u && secondResolved.elements.size() == Count, "column decode memo: second resolution failed");
+    require(afterSecond.columnHits - afterFirst.columnHits == Count && afterSecond.decodes - afterFirst.decodes == 0u && afterSecond.decodesShared - afterFirst.decodesShared == 0u, "column decode memo: second shader variant did not hit the cached column");
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        require(recordFlags(secondResolved, 1u, index) == recordFlags(firstResolved, 0u, index) && secondResolved.elements[index].words == baseWords[index].dwords, "column decode memo: cached column returned different record");
+    }
+
+    {
+        auto mixedWords = baseWords;
+        for (std::uint32_t index = 1u; index < Count; index += 2u) {
+            mixedWords[index] = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x350000000ull + index * 256ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), TableType2D), 8u, 0xffu};
+        }
+        mixedWords.back() = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x360000000ull}), 0u, TableType2D), 8u, 0xffu};
+        auto mixedInfo = firstInfo;
+        auto floatMode = firstImage;
+        floatMode.numericClass = IrTextureNumericClass::Float;
+        mixedInfo.runtimeImageModes[0] = {firstImage, floatMode};
+        const auto mixedSnapshot = makeColumnSnapshot(1u, 0u, mixedWords);
+        const auto cold = ResourceMaterializer::ResolveImageTables(mixedInfo, mixedSnapshot, 0x636f6c756d6e2000ull);
+        const auto beforeWarm = ResourceMaterializer::TableReuse();
+        const auto warm = ResourceMaterializer::ResolveImageTables(mixedInfo, mixedSnapshot, 0x636f6c756d6e2001ull);
+        const auto afterWarm = ResourceMaterializer::TableReuse();
+        require(cold.faults == 1u && warm.faults == 1u && warm.map == cold.map, "column decode memo: heterogeneous poison column changed on reuse");
+        require(afterWarm.columnHits - beforeWarm.columnHits == Count && afterWarm.decodes == beforeWarm.decodes, "column decode memo: heterogeneous column missed cache");
+        for (std::uint32_t index = 0u; index + 1u < Count; ++index) {
+            const auto flags = recordFlags(warm, 0u, index);
+            require((flags & Abi::PoisonFlag) == 0u && (flags >> Abi::ModeShift) == index % 2u && warm.elements[index].words == mixedWords[index].dwords, "column decode memo: heterogeneous mode or descriptor index changed");
+        }
+        const auto flags = recordFlags(warm, 0u, Count - 1u);
+        require((flags & Abi::PoisonFlag) != 0u && warm.poison.at(flags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::InvalidFormat, "column decode memo: poison slot lost its reason");
+    }
+
+    for (std::uint32_t round = 0; round < 4u; ++round) {
+        std::vector<DescriptorValue> concurrentWords(8192u, baseWords.front());
+        concurrentWords.back() = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x330000000ull + round * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        std::array<ResourceSnapshot, 8> snapshots;
+        for (auto& snapshot : snapshots) snapshot = makeColumnSnapshot(1u, 0u, concurrentWords);
+        std::array<std::promise<ResolvedImageTables>, 8> outputs;
+        std::array<std::thread, 8> workers;
+        std::barrier start(static_cast<std::ptrdiff_t>(workers.size()));
+        const auto beforeConcurrent = ResourceMaterializer::TableReuse();
+        for (std::size_t index = 0; index < workers.size(); ++index) {
+            workers[index] = std::thread([&, index] {
+                start.arrive_and_wait();
+                try {
+                    outputs[index].set_value(ResourceMaterializer::ResolveImageTables(firstInfo, snapshots[index], 0x636f6c756d6e1000ull + round * workers.size() + index));
+                } catch (...) {
+                    outputs[index].set_exception(std::current_exception());
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (auto& output : outputs) {
+            const auto resolved = output.get_future().get();
+            require(resolved.faults == 0u && resolved.elements.size() == 2u && resolved.elements.back().words == concurrentWords.back().dwords, "column decode memo: concurrent resolution returned different records");
+        }
+        const auto afterConcurrent = ResourceMaterializer::TableReuse();
+        require(afterConcurrent.columnInsertions - beforeConcurrent.columnInsertions == 1u, "column decode memo: concurrent resolutions published duplicate columns");
+        const auto warm = ResourceMaterializer::ResolveImageTables(firstInfo, snapshots.front(), 0x636f6c756d6e2000ull + round);
+        const auto afterWarm = ResourceMaterializer::TableReuse();
+        require(warm.faults == 0u && afterWarm.columnHits - afterConcurrent.columnHits == concurrentWords.size(), "column decode memo: published column lost decoded slots");
+    }
+
+    auto modifiedWords = baseWords;
+    modifiedWords[17] = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x320000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+    const auto modifiedSnapshot = makeColumnSnapshot(1u, 0u, modifiedWords);
+    const auto beforeModified = ResourceMaterializer::TableReuse();
+    const auto modifiedResolved = ResourceMaterializer::ResolveImageTables(firstInfo, modifiedSnapshot, 0x636f6c756d6e0003ull);
+    const auto afterModified = ResourceMaterializer::TableReuse();
+    require(modifiedResolved.faults == 0u && modifiedResolved.elements.size() == Count && modifiedResolved.elements[17].words == modifiedWords[17].dwords, "column decode memo: modified column did not resolve updated entry");
+    require(afterModified.columnHits - beforeModified.columnHits == 0u && afterModified.decodes > beforeModified.decodes && (afterModified.decodes - beforeModified.decodes) + (afterModified.decodesShared - beforeModified.decodesShared) == Count, "column decode memo: modified column erroneously reused old column");
+
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        require(modifiedResolved.elements[index].words == modifiedWords[index].dwords && recordFlags(modifiedResolved, 0u, index) == recordFlags(firstResolved, 0u, index), "column decode memo: modified column changed descriptor contents or flags");
+    }
+
+    ImageResource compareImage = firstImage;
+    compareImage.depthCompare = true;
+    compareImage.numericClass = IrTextureNumericClass::Float;
+    ShaderInfo compareInfo;
+    compareInfo.images.push_back(compareImage);
+    compareInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(compareImage));
+    const auto beforeCompare = ResourceMaterializer::TableReuse();
+    const auto compareResolved = ResourceMaterializer::ResolveImageTables(compareInfo, firstSnapshot, 0x636f6c756d6e0004ull);
+    const auto afterCompare = ResourceMaterializer::TableReuse();
+    const auto compareFlags = recordFlags(compareResolved, 0u, 0u);
+    require(compareResolved.faults == Count && (compareFlags & Abi::PoisonFlag) != 0u && compareResolved.poison.at(compareFlags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::NumericClass, "column decode memo: depthCompare interface collided with non-compare column");
+    require(afterCompare.columnHits - beforeCompare.columnHits == 0u && afterCompare.decodes - beforeCompare.decodes == Count, "column decode memo: depthCompare interface hit non-compare column");
+
+    {
+        struct GcnGuard {
+            bool previous;
+            ~GcnGuard() { SetGcnGuestShaders(previous); }
+        } guard{GcnGuestShaders()};
+        SetGcnGuestShaders(true);
+        const auto beforeGcn = ResourceMaterializer::TableReuse();
+        const auto gcnResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x636f6c756d6e0005ull);
+        const auto afterGcn = ResourceMaterializer::TableReuse();
+        require(afterGcn.columnHits - beforeGcn.columnHits == 0u && gcnResolved.map.size() != 0u, "column decode memo: GCN resolution hit RDNA cached column");
+    }
+
+    auto malformedWords = baseWords;
+    malformedWords[3].dwordCount = 4u;
+    const auto malformedSnapshot = makeColumnSnapshot(1u, 0u, malformedWords);
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::ResolveImageTables(firstInfo, malformedSnapshot, 0x636f6c756d6e0006ull)); }, "runtime image descriptor must contain eight dwords", "column decode memo: malformed dwordCount != 8 descriptor was accepted");
 }
 
 void verifyImageTableResolutionGrowth() {
@@ -7915,11 +8268,21 @@ void verifyDescriptorPhis() {
         return std::ranges::any_of(rawCapture->snapshot.images, [&](const DescriptorValue& value) { return value.dwords == words; });
     };
     require(rawCapture->snapshot.images.size() == 2u && holdsRaw(directImage) && holdsRaw(loadedImage), "descriptor Phi: the capture did not keep both the literal and loaded T#s");
-    for (const auto& source : rawCapture->plan->descriptorSources) {
+    for (std::size_t sourceIndex = 0; sourceIndex < rawCapture->plan->descriptorSources.size(); ++sourceIndex) {
+        const auto& source = rawCapture->plan->descriptorSources[sourceIndex];
         if (source.requiredBlocks.empty()) continue;
         for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
-            const auto* read = source.dwords[dword]->Resolve();
-            if (read->Opcode() == IrOpcode::LoadAddressU32) require(rawCapture->plan->memoryInfo.at(read->Flags<MemoryFlags>().index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+            if (!rawCapture->plan->compact.values.empty()) {
+                const auto& read = rawCapture->plan->compact.values[rawCapture->plan->compact.sourceDwords[sourceIndex * 8u + dword]];
+                if (read.opcode == IrOpcode::LoadAddressU32) {
+                    MemoryFlags flags{};
+                    std::memcpy(&flags, &read.flags, sizeof(flags));
+                    require(rawCapture->plan->memoryInfo.at(flags.index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+                }
+            } else {
+                const auto* read = source.dwords[dword]->Resolve();
+                if (read->Opcode() == IrOpcode::LoadAddressU32) require(rawCapture->plan->memoryInfo.at(read->Flags<MemoryFlags>().index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+            }
         }
     }
     require(!Recompile(rawRequest).spirv.empty(), "descriptor Phi: a scalar-address-loaded T# merged with a literal did not recompile");
@@ -12451,10 +12814,23 @@ void verifyGuardedDirectRoot() {
     AgcDriver::ShaderMemory validMemory({});
     const auto valid = validMemory.Capture(branch.request);
     require(valid->snapshot.srtPoison.empty(), "guarded direct root: a mapped direct pointer was poisoned");
-    const auto read = std::find_if(valid->plan->srtReads.begin(), valid->plan->srtReads.end(), [](const auto& candidate) { return candidate.value->template Flags<MemoryFlags>().pc == 0x2cu; });
-    require(read != valid->plan->srtReads.end(), "guarded direct root: the scalar read was not planned");
-    require(!Detail::LoadedFromMemory(*read->value->Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
-    require(valid->snapshot.flattenedSrt.at(read->flatOffset) == payload, "guarded direct root: the mapped scalar read has the wrong word");
+    std::size_t readSlot = valid->plan->srtReads.size();
+    for (std::size_t slot = 0; slot < valid->plan->srtReads.size(); ++slot) {
+        if (!valid->plan->compact.values.empty()) {
+            const Detail::CompactNode node(*valid->plan, valid->plan->compact.srtReads[slot]);
+            if (node.Flags<MemoryFlags>().pc == 0x2cu) {
+                readSlot = slot;
+                require(!Detail::LoadedFromMemoryNode(node.Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
+                break;
+            }
+        } else if (valid->plan->srtReads[slot].value->Flags<MemoryFlags>().pc == 0x2cu) {
+            readSlot = slot;
+            require(!Detail::LoadedFromMemory(*valid->plan->srtReads[slot].value->Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
+            break;
+        }
+    }
+    require(readSlot < valid->plan->srtReads.size(), "guarded direct root: the scalar read was not planned");
+    require(valid->snapshot.flattenedSrt.at(valid->plan->srtReads[readSlot].flatOffset) == payload, "guarded direct root: the mapped scalar read has the wrong word");
     const auto validRegions = validMemory.Regions();
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
@@ -12494,7 +12870,24 @@ void verifyGuardedDirectRoot() {
         require(decodedPlan.controlFlow[block].flatSlots == valid->plan->controlFlow[block].flatSlots, "guarded direct root: cached control flow lost its flat slots");
     }
     IrResourcePlan decodedIrPlan;
-    require(ShaderDiskCache::DecodePlan(encodedPlan, decodedIrPlan), "guarded direct root: cannot decode the IR control plan");
+    {
+        const char* previous = std::getenv("APS5_VERIFY_SRT_COMPACT");
+        const std::string saved = previous != nullptr ? previous : std::string{};
+        const bool hadPrevious = previous != nullptr;
+#ifdef _WIN32
+        _putenv_s("APS5_VERIFY_SRT_COMPACT", "1");
+#else
+        setenv("APS5_VERIFY_SRT_COMPACT", "1", 1);
+#endif
+        const bool decodedIr = ShaderDiskCache::DecodePlan(encodedPlan, decodedIrPlan);
+#ifdef _WIN32
+        _putenv_s("APS5_VERIFY_SRT_COMPACT", hadPrevious ? saved.c_str() : "");
+#else
+        if (hadPrevious) setenv("APS5_VERIFY_SRT_COMPACT", saved.c_str(), 1);
+        else unsetenv("APS5_VERIFY_SRT_COMPACT");
+#endif
+        require(decodedIr, "guarded direct root: cannot decode the IR control plan");
+    }
     decodedIrPlan.compact = {};
     struct ReadContext {
         std::uint64_t root;
@@ -12598,7 +12991,10 @@ void verifyGuardedNullPointers() {
         0xe0701000u, 0x80010102u, 0xbf810000u};
     const std::vector<std::uint32_t> descriptorCode{0xf4040280u, 0xfa000018u, 0xbf8cc07fu, 0xf4080105u, 0xfa000000u, 0xbf8cc07fu, 0x34040082u, 0xe0701000u,
         0x80010002u, 0xbf810000u};
-    const auto slotPc = [](const IrResourcePlan& plan, std::uint32_t slot) { return plan.srtReads.at(slot).value->Flags<MemoryFlags>().pc; };
+    const auto slotPc = [](const IrResourcePlan& plan, std::uint32_t slot) {
+        if (!plan.compact.values.empty()) return Detail::CompactNode(plan, plan.compact.srtReads.at(slot)).Flags<MemoryFlags>().pc;
+        return plan.srtReads.at(slot).value->Flags<MemoryFlags>().pc;
+    };
     const auto faultBinding = [](const RecompileResult& result) {
         return std::any_of(result.bindings.begin(), result.bindings.end(), [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::FaultBuffer; });
     };
@@ -14352,6 +14748,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
             verifySharedImageTableResolution();
+            verifySharedDecodeMemo();
+            verifyColumnDecodeMemo();
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
             return 0;
         }
@@ -14361,10 +14759,6 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
-            return 0;
-        }
-        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-shared") {
-            verifyTableDecodeMemoShared();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {
