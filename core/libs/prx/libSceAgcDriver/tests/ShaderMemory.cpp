@@ -421,7 +421,7 @@ void verifyFrontendPair() {
     }
 }
 
-void verifySpecializedModuleRelease() {
+void verifySpecializedModuleRelease(bool reload = false) {
     using namespace ShaderRecompiler;
     const std::array<std::uint32_t, 1> color{0x3f800000u};
     const std::vector<std::uint32_t> code{0xbf800003u, 0x7e000200u, 0xf800180fu, 0u, 0xbf810000u};
@@ -444,8 +444,11 @@ void verifySpecializedModuleRelease() {
         words = first.spirv.Copy();
     }
     require(released.Expired() != (std::getenv("APS5_KEEP_SPECIALIZED_MIB") != nullptr), "specialized module release: the module caches kept the words of a module no result uses, or APS5_KEEP_SPECIALIZED_MIB released a kept module");
+    ShaderDiskCache::Flush();
+    const auto before = ShaderDiskCache::Totals();
     const auto again = Recompile(pixel);
-    require(again.specializationId == specializationId, "specialized module release: a module built again from its key got another specialization ID");
+    if (reload) require(ShaderDiskCache::Totals().specializedHits == before.specializedHits + 1, "specialized module reload: a released module was specialized again instead of read back from the disk cache");
+    require(again.specializationId == specializationId,"specialized module release: a module built again from its key got another specialization ID");
     require(std::ranges::equal(again.spirv.Words(), words), "specialized module release: a module built again from its key has other words");
     const auto shared = Recompile(pixel);
     require(shared.spirv.data() == again.spirv.data(), "specialized module release: a second result of a live module copied its words");
@@ -14200,10 +14203,11 @@ void verifyTableKeep() {
 
 int main(int argc, char** argv) {
     try {
+        const bool reload = argc == 2 && std::string_view(argv[1]) == "--specialized-module-reload";
 #ifdef _WIN32
-        _putenv_s("ANYPS5_NO_SHADER_CACHE", "1");
+        _putenv_s("ANYPS5_NO_SHADER_CACHE", reload ? "" : "1");
 #else
-        setenv("ANYPS5_NO_SHADER_CACHE", "1", 1);
+        setenv("ANYPS5_NO_SHADER_CACHE", reload ? "" : "1", 1);
 #endif
         using namespace ShaderRecompiler;
         if (argc == 2 && std::string_view(argv[1]) == "--table-keep") {
@@ -14214,6 +14218,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--layer-specialization-release") {
             verifyLayerSpecializationRelease();
             std::cout << "Layer specialization metadata survives SPIR-V release and rebuild\n";
+            return 0;
+        }
+        if (reload) {
+            require(ShaderRecompiler::ShaderDiskCache::Enabled(), "specialized module reload: the disk cache is not enabled");
+            verifySpecializedModuleRelease(true);
+            std::cout << "A released specialized module is read back from the disk cache\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-release") {
