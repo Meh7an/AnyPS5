@@ -69,9 +69,9 @@ std::size_t RoundUp(std::size_t value) {
     return (value + PageBytes - 1u) / PageBytes * PageBytes;
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> Image(const void* texels, std::uint32_t width = Width, std::uint32_t height = Height) {
     const auto address = AddressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
 }
 
 std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
@@ -211,6 +211,7 @@ struct Step {
     std::uint64_t compared;
     std::uint64_t used;
     std::uint64_t skipped;
+    std::uint64_t passes;
 };
 
 Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
@@ -220,7 +221,7 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     const auto after = AgcDriver::Graphics::ImageTableReuses();
     Require(red == Row(expected), "image table large: " + what + " sampled the wrong texels");
     std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed), static_cast<unsigned long long>(after.lookupsSkipped - before.lookupsSkipped));
-    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
+    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped, after.precompareRuns - before.precompareRuns};
 }
 
 void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
@@ -359,6 +360,177 @@ void PendingMoveRun(AgcDriver::VulkanDevice& device) {
     std::printf("image table large: pending moves: baseline %llu used; far %llu; one texture %llu; one byte %llu; two textures %llu; before %llu; unranged %llu; switch off %llu\n", static_cast<unsigned long long>(baseline.used), static_cast<unsigned long long>(outside.used), static_cast<unsigned long long>(exact.used), static_cast<unsigned long long>(inside.used), static_cast<unsigned long long>(straddle.used), static_cast<unsigned long long>(before.used), static_cast<unsigned long long>(wide.used), static_cast<unsigned long long>(killed.used));
 }
 
+constexpr std::uint32_t LargeSide = 512;
+constexpr std::uint32_t LargeBytes = LargeSide * LargeSide * 4;
+constexpr std::uint32_t LargeCount = 8;
+
+float LargeTexel(std::uint32_t index, float bias, std::uint32_t lane) {
+    return 500000.0f + bias + static_cast<float>(index) * 1000.0f + static_cast<float>(lane);
+}
+
+void FillLarge(float* texels, std::uint32_t index, float bias) {
+    for (std::uint32_t y = 0; y < LargeSide; ++y) {
+        for (std::uint32_t x = 0; x < LargeSide; ++x) texels[static_cast<std::size_t>(y) * LargeSide + x] = LargeTexel(index, bias, x / (LargeSide / Width));
+    }
+}
+
+std::uint32_t LargeRecord(std::uint32_t index) {
+    return 100u + index * 50u;
+}
+
+class LargeTextures {
+public:
+    LargeTextures() : memory(AllocateLoose(Bytes)) {
+        Require(memory != nullptr, "image table large: cannot allocate the large textures");
+        first = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(memory) + PageBytes - 1u) / PageBytes * PageBytes);
+    }
+
+    LargeTextures(const LargeTextures&) = delete;
+    LargeTextures& operator=(const LargeTextures&) = delete;
+
+    ~LargeTextures() { ReleaseLoose(memory, Bytes); }
+
+    float* Texels(std::uint32_t index) const { return reinterpret_cast<float*>(first + static_cast<std::size_t>(index) * LargeBytes); }
+
+private:
+    static constexpr std::size_t Bytes = static_cast<std::size_t>(LargeCount) * LargeBytes + PageBytes;
+    std::uint8_t* memory;
+    std::uint8_t* first = nullptr;
+};
+
+float* RewriteTexels = nullptr;
+std::uint32_t RewriteIndex = 0;
+float RewriteBias = 0.0f;
+std::uint32_t Rewrites = 0;
+
+void RewriteAfterCompare() {
+    ++Rewrites;
+    FillLarge(RewriteTexels, RewriteIndex, RewriteBias);
+}
+
+void FewLargeComparesRun(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ImageTableReuses;
+    using AgcDriver::Graphics::PersistentTableCounted;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+    const bool persistent = std::getenv("APS5_NO_PERSIST_TABLES") == nullptr && Records >= 1024u;
+    const bool stateRefreshOff = Switches::Set(RuntimeSwitch::NoTableStateRefresh);
+    Switches::Assign(RuntimeSwitch::NoTableStateRefresh, true);
+    Switches::Assign(RuntimeSwitch::NoParallelTableCompare, false);
+    Switches::Assign(RuntimeSwitch::NoTableCompareSkip, true);
+    Switches::Assign(RuntimeSwitch::NoCompareAheadByBytes, false);
+    std::printf("image table large: a few large textures outside the write watch\n");
+    GuestBlock block(false);
+    LargeTextures large;
+    for (std::uint32_t texture = 0; texture < Records + Spare; ++texture) Fill(block, texture, 0.25f);
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        SetRecord(block, texture, texture);
+        Keys[texture] = texture;
+    }
+    std::array<float, LargeCount> bias{};
+    for (std::uint32_t index = 0; index < LargeCount; ++index) {
+        bias[index] = 0.25f;
+        FillLarge(large.Texels(index), index, bias[index]);
+        auto* words = block.Table() + static_cast<std::size_t>(LargeRecord(index)) * (Stride / 4u);
+        const auto image = Image(large.Texels(index), LargeSide, LargeSide);
+        std::copy(image.begin(), image.end(), words + 4);
+    }
+    const auto srt = Buffer(block.Table(), Records * Stride);
+    const auto keys = Buffer(Keys.data(), Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    std::copy(srt.begin(), srt.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(output.begin(), output.end(), Srt.begin() + 8);
+    const auto result = Compile(device, block);
+
+    const auto sample = [&](std::uint32_t index, const std::string& what) {
+        std::array<float, Width> expected{};
+        for (std::uint32_t lane = 0; lane < Width; ++lane) expected[lane] = LargeTexel(index, bias[index], lane);
+        return Sample(device, result, LargeRecord(index), expected.data(), "a few large: " + what);
+    };
+    const auto nextEpoch = [&](std::uint32_t index, const std::string& what) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return sample(index, what);
+    };
+    const auto rewrite = [&](std::uint32_t index, float value) {
+        bias[index] = value;
+        FillLarge(large.Texels(index), index, value);
+    };
+    const auto rewriteAfterCompare = [&](std::uint32_t index, float value) {
+        RewriteTexels = large.Texels(index);
+        RewriteIndex = index;
+        RewriteBias = value;
+        Rewrites = 0;
+        AgcDriver::Graphics::SetPrecompareHookForTest(&RewriteAfterCompare);
+    };
+
+    nextEpoch(0, "the first dispatch over the table");
+    const auto ahead = nextEpoch(1, "the next epoch");
+    Require(ahead.passes == 1u && ahead.compared == LargeCount && ahead.used == LargeCount, "image table large: a few large: the build did not compare its large textures ahead and use every result");
+    rewrite(2, 0.5f);
+    const auto changed = nextEpoch(2, "a texture the CPU rewrote");
+    Require(changed.compared == LargeCount && changed.used == LargeCount, "image table large: a few large: the build after a rewrite did not use its compares");
+    nextEpoch(3, "an unchanged texture beside it");
+
+    rewriteAfterCompare(4, 0.75f);
+    nextEpoch(4, "a texture rewritten after its compare ahead keeps the compared contents in that build");
+    AgcDriver::Graphics::SetPrecompareHookForTest(nullptr);
+    Require(Rewrites == 1u, "image table large: a few large: the compare ahead did not run");
+    bias[4] = 0.75f;
+    nextEpoch(4, "the same texture in the next build");
+
+    Switches::Assign(RuntimeSwitch::VerifyPersistTables, true);
+    rewriteAfterCompare(5, 0.5f);
+    bias[5] = 0.5f;
+    const auto unverified = ImageTableReuses();
+    nextEpoch(5, "verification: a texture rewritten after its compare ahead is compared again");
+    AgcDriver::Graphics::SetPrecompareHookForTest(nullptr);
+    const auto verified = ImageTableReuses();
+    Require(Rewrites == 1u && verified.precompareVerified - unverified.precompareVerified == LargeCount && verified.precompareVerifyDiffered - unverified.precompareVerifyDiffered == 1u, "image table large: a few large: verification did not count exactly the one result that no longer held");
+    nextEpoch(5, "verification: the table with nothing written");
+    const auto quiet = ImageTableReuses();
+    Require(quiet.precompareVerified - verified.precompareVerified == LargeCount && quiet.precompareVerifyDiffered == verified.precompareVerifyDiffered, "image table large: a few large: verification counted a difference with nothing written");
+    Switches::Assign(RuntimeSwitch::VerifyPersistTables, false);
+
+    Switches::Assign(RuntimeSwitch::NoCompareAheadByBytes, true);
+    const auto off = nextEpoch(6, "the byte floor switched off");
+    Require(off.passes == 0u && off.compared == 0u && off.used == 0u, "image table large: a few large: eight textures were compared ahead with the switch off");
+    rewrite(6, 0.5f);
+    nextEpoch(6, "a rewritten texture with the byte floor switched off");
+    Switches::Assign(RuntimeSwitch::NoCompareAheadByBytes, false);
+
+    Switches::Assign(RuntimeSwitch::NoTableCompareSkip, false);
+    nextEpoch(0, "skips: the build that remembers the compares");
+    const auto servedBefore = PersistentTableCounted().servedCompared;
+    const auto skipped = sample(1, "skips: the same epoch");
+    Require(skipped.compared == LargeCount && skipped.skipped == LargeCount && skipped.used == 0u, "image table large: a few large: the lookups of the unchanged large textures were not skipped");
+    Require(!persistent || PersistentTableCounted().servedCompared - servedBefore == LargeCount, "image table large: a few large: the persistent table did not serve the compared entries");
+    rewrite(7, 0.5f);
+    const auto rewritten = sample(7, "skips: a rewritten texture");
+    Require(rewritten.skipped == LargeCount - 1u, "image table large: a few large: the skip did not leave exactly the rewritten texture to a full lookup");
+    const auto renewed = sample(7, "skips: the rewritten texture again");
+    Require(renewed.skipped == LargeCount, "image table large: a few large: the rewritten texture was not skipped again after its lookup");
+
+    MoveUnranged = true;
+    MoveFired = false;
+    AgcDriver::Graphics::SetPrecompareHookForTest(&MoveDuringPass);
+    const auto moved = sample(2, "skips: the pending serial moved after the compare ahead");
+    AgcDriver::Graphics::SetPrecompareHookForTest(nullptr);
+    Require(MoveFired && moved.skipped == 0u && moved.used == 0u, "image table large: a few large: compare results survived a move of the pending serial");
+    sample(3, "skips: the table after that");
+
+    Switches::Assign(RuntimeSwitch::VerifyPersistTables, true);
+    AgcDriver::Graphics::SetPersistentVerifyRotationForTest(1);
+    const auto beforeChecks = PersistentTableCounted();
+    sample(3, "verification: every skipped lookup done again");
+    const auto afterChecks = PersistentTableCounted();
+    AgcDriver::Graphics::SetPersistentVerifyRotationForTest(0);
+    Switches::Assign(RuntimeSwitch::VerifyPersistTables, false);
+    Require(!persistent || (afterChecks.skipsVerified - beforeChecks.skipsVerified == LargeCount && afterChecks.skipsMismatched == beforeChecks.skipsMismatched), "image table large: a few large: verification did not resolve every skipped entry again, or one returned another texture");
+    Switches::Assign(RuntimeSwitch::NoTableStateRefresh, stateRefreshOff);
+    std::printf("image table large: a few large: passed (%s tables, %llu skips verified)\n", persistent ? "persistent" : "remembered", static_cast<unsigned long long>(afterChecks.skipsVerified - beforeChecks.skipsVerified));
+}
+
 std::uint64_t VerifyHookAddress = 0;
 std::uint64_t VerifyHookFired = 0;
 
@@ -438,6 +610,7 @@ int main(int argc, char** argv) {
             Run(*device, false, loose, true);
         }
         PendingMoveRun(*device);
+        FewLargeComparesRun(*device);
         VerifyStampRun(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);

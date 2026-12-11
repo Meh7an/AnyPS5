@@ -68,7 +68,11 @@ private:
             done.store(0, std::memory_order_relaxed);
             ++generation;
         }
-        wake.notify_all();
+        if (count > workers.size()) {
+            wake.notify_all();
+        } else {
+            for (std::size_t helper = 1; helper < count; ++helper) wake.notify_one();
+        }
         drain(spans, equal, task, count);
         std::unique_lock lock(mutex);
         finished.wait(lock, [&] { return working == 0 && done.load(std::memory_order_acquire) == count; });

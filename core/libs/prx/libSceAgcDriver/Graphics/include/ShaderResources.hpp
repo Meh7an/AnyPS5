@@ -218,6 +218,9 @@ struct ImageTableReuseCounts {
     std::uint64_t viewsProvedDcc = 0;
     std::uint64_t viewsOverlapping = 0;
     std::uint64_t viewsNested = 0;
+    std::uint64_t precompareRuns = 0;
+    std::uint64_t precompareVerified = 0;
+    std::uint64_t precompareVerifyDiffered = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 struct PersistTableCounts {
@@ -276,6 +279,8 @@ struct PersistentTableStats {
     std::uint64_t checksReused = 0;
     std::uint64_t checksRedone = 0;
     std::uint64_t checksDiffered = 0;
+    std::uint64_t skipsVerified = 0;
+    std::uint64_t skipsMismatched = 0;
 };
 PersistentTableStats PersistentTableCounted();
 void SetPersistentTableMinimumEntriesForTest(std::uint32_t entries);

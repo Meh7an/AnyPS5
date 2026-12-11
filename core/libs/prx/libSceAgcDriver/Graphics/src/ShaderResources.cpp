@@ -651,6 +651,8 @@ struct TableCounters {
     std::atomic<std::uint64_t> precompareCompared{0};
     std::atomic<std::uint64_t> precompareUsed{0};
     std::atomic<std::uint64_t> precompareDiffered{0};
+    std::atomic<std::uint64_t> precompareVerified{0};
+    std::atomic<std::uint64_t> precompareVerifyDiffered{0};
     std::atomic<std::uint64_t> lookupsSkipped{0};
     std::atomic<std::uint64_t> skipsRefused{0};
     std::array<std::atomic<std::uint64_t>, 4> stampsChecked{};
@@ -687,6 +689,7 @@ std::uint64_t NextTextureSerial() {
 
 constexpr std::size_t ParallelTableMinimumEntries = 256;
 constexpr std::uint64_t ParallelTableMinimumBytes = 1ull << 20u;
+constexpr std::size_t TableBuildMinimumCompares = 2;
 constexpr std::size_t ReresolveMinimumEntries = 2;
 constexpr std::uint64_t ReresolveMinimumBytes = 2ull << 20u;
 
@@ -933,6 +936,14 @@ void VerifyStampProof(const CachedTexture& entry, std::uint64_t address, std::ui
     if (stale <= StampReportLimit) {
         AgcDriver::ProfilePrint_nid_no_patch("[tables] STALE write stamp (%s): %llu bytes at 0x%llx differ from the snapshot, yet no write is stamped after generation %llu (newest stamp %llu, %s, %s)\n", StampSiteNames[site], static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(address), static_cast<unsigned long long>(generation), static_cast<unsigned long long>(GuestMemory::NewestStamp(address, bytes)), address >= MapperWindowFloor ? "mapper window" : "user arena", digested ? "digests" : "bytes");
     }
+}
+
+void CheckComparedAhead(std::uint64_t serial, std::uint64_t address, std::uint64_t bytes, bool ahead, bool now) {
+    auto& counters = TableCounts();
+    counters.precompareVerified.fetch_add(1, std::memory_order_relaxed);
+    if (ahead == now) return;
+    if (counters.precompareVerifyDiffered.fetch_add(1, std::memory_order_relaxed) >= StampReportLimit) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[tables] COMPARE-AHEAD MISMATCH: %llu bytes at 0x%llx (cache entry %llu): the compare ahead found them %s, the compare at the lookup finds them %s\n", static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(address), static_cast<unsigned long long>(serial), ahead ? "unchanged" : "changed", now ? "unchanged" : "changed");
 }
 
 struct ProvedTexture {
@@ -1327,6 +1338,7 @@ void reportTextureCounters() {
     AgcDriver::ProfilePrint_nid_no_patch("[tables] pending registry moves: %llu with a range, %llu without; range proof queries %llu: failed because the record did not reach back %llu, an unranged move %llu, an overlapping move %llu, a missing entry %llu; moves since the pre-pass: up to 16 %llu, up to 256 %llu, up to 4,095 %llu, more %llu\n", static_cast<unsigned long long>(moves.ranged), static_cast<unsigned long long>(moves.unranged), static_cast<unsigned long long>(moves.queries), static_cast<unsigned long long>(moves.overflow), static_cast<unsigned long long>(moves.unrangedHit), static_cast<unsigned long long>(moves.overlapHit), static_cast<unsigned long long>(moves.missing), static_cast<unsigned long long>(moves.distance[0]), static_cast<unsigned long long>(moves.distance[1]), static_cast<unsigned long long>(moves.distance[2]), static_cast<unsigned long long>(moves.distance[3]));
     AgcDriver::ProfilePrint_nid_no_patch("[tables] compares done inline by a lookup, by why there was no result ahead:%s entries offered to the pre-pass: %llu, dropped by:%s passes under the minimum: %llu, pool busy: %llu\n", inlineWhy.c_str(), count(tables.aheadCandidates), aheadSkipped.c_str(), count(tables.aheadSmallPasses), count(tables.aheadPoolBusy));
     AgcDriver::ProfilePrint_nid_no_patch("[tables] entries resolved fresh that cannot be proved by a write stamp, by first failing reason:%s all reasons that applied:%s parallel compares: %llu table passes, %llu entries compared ahead, %llu results used by a lookup, %llu of the compared ones differed; %llu lookups skipped on a compare proof, %llu compare proofs refused\n", liveWhy.c_str(), liveHas.c_str(), count(tables.precompareRuns), count(tables.precompareCompared), count(tables.precompareUsed), count(tables.precompareDiffered), count(tables.lookupsSkipped), count(tables.skipsRefused));
+    if (count(tables.precompareVerified) != 0) AgcDriver::ProfilePrint_nid_no_patch("[tables] compare-ahead results verified by a compare at the lookup: %llu, differed %llu\n", count(tables.precompareVerified), count(tables.precompareVerifyDiffered));
     AgcDriver::ProfilePrint_nid_no_patch("[tables] entries that no write stamp proves, by the reasons that applied together:%s memory not watched, by where it lies:%s\n", liveCross.c_str(), watchGaps.c_str());
     AgcDriver::ProfilePrint_nid_no_patch("[tables] build phases of resolved tables:%s state parts that differed from a remembered table's:%s after a resolve:%s changed entries: %llu in %llu tables; entries of kept tables: %llu, of them live %llu, substitutes %llu, partners %llu, rejected %llu; slots evicted by newer tables: %llu\n", phases.c_str(), differs.c_str(), remembered.c_str(), count(tables.changedElements), count(tables.changedTables), count(tables.keptElements), count(tables.liveElements), count(tables.substituteElements), count(tables.partnerElements), count(tables.rejectedElements), count(tables.slotsEvicted));
     reportPersistTables();
@@ -2083,7 +2095,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                     GuestMemory::FlushGpuWrites(address, bytes);
                     if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
                     TableCounts().precompareUsed.fetch_add(1, std::memory_order_relaxed);
-                    return *known;
+                    if (!RuntimeSwitches::Set(RuntimeSwitch::VerifyPersistTables)) return *known;
+                    const bool now = digested ? GuestMemory::EqualsCommittedDigests(address, bytes, it->digests) : GuestMemory::EqualsCommitted(address, it->bytes);
+                    CheckComparedAhead(it->serial, address, bytes, *known, now);
+                    return now;
                 }
                 if (known.has_value()) why = InlineWhy::WrittenAtUse;
                 const auto compareStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4556,6 +4571,9 @@ struct PersistentCounters {
     std::atomic<std::uint64_t> verified{0};
     std::atomic<std::uint64_t> mismatched{0};
     std::atomic<std::uint64_t> mismatchedDuring{0};
+    std::atomic<std::uint64_t> skipsVerified{0};
+    std::atomic<std::uint64_t> skipsMismatched{0};
+    std::atomic<std::uint64_t> skipsMismatchedDuring{0};
     std::atomic<std::uint64_t> evicted{0};
     std::atomic<std::uint64_t> storesDropped{0};
     std::atomic<std::uint64_t> records{0};
@@ -4904,6 +4922,7 @@ void reportPersistentTables() {
     std::string held;
     for (std::size_t part = 0; part < ReusePartCount; ++part) held += std::string(" ") + ReusePartNames[part] + " " + std::to_string(count(counts.reuseHeld[part])) + ";";
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] stamp records written back after a build: %llu, left as they were %llu\n", count(counts.writeBacks), count(counts.skippedWriteBacks));
+    if (count(counts.skipsVerified) != 0) AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] entries the compare skip served that were resolved again to verify: %llu, mismatched %llu (%llu of them with a write over the entry stamped or pending since the build began)\n", count(counts.skipsVerified), count(counts.skipsMismatched), count(counts.skipsMismatchedDuring));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] sampler checks of entries served by a record: %llu reused, %llu done again, %llu saved results that a fresh check contradicted\n", count(counts.checksReused), count(counts.checksRedone), count(counts.checksDiffered));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] builds after another build of the same table: %llu (%llu entries); unchanged since it:%s all of these %llu builds (%llu entries); all that stamp records need %llu builds (%llu entries)\n", count(counts.reuseBuilds), count(counts.reuseEntries), held.c_str(), count(counts.reuseWhole), count(counts.reuseWholeEntries), count(counts.reuseStamped), count(counts.reuseStampedEntries));
     AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] tables of %u or more entries, since the start: %llu builds, %llu entries; served from records: stamped %llu, compared %llu, views %llu; resolved:%s not recordable %llu; records made %llu (refused at publish %llu, of them over shared pages %llu; views that left their view %llu, views over an image the lookup would not choose by key %llu), held %llu (%llu MiB of %llu), evicted %llu, stores dropped %llu; write events naming records %llu, overflows %llu; sweeps %llu, of new ranges only %llu (failed spans %llu); verify: %llu checked, %llu mismatched (%llu of them with the newest write stamp made during the build); layout memo: %llu hits, %llu misses, %llu evicted, %llu verified, %llu mismatched; record index: %llu builds used it (%llu finds avoided), %llu rebuilt, %llu mismatched; time %.0f ms, by phase:%s\n", PersistentMinimumEntries(), count(counts.builds), count(counts.entries), count(counts.served[0]), count(counts.served[1]), count(counts.served[2]), missed.c_str(), count(counts.unrecorded), count(counts.recordsMade), count(counts.recordsRefused), count(counts.sharedRefused), count(counts.unstableViews), count(counts.offKeyViews), count(counts.records), count(counts.bytes) >> 20u, static_cast<unsigned long long>(PersistentByteCap() >> 20u), count(counts.evicted), count(counts.storesDropped), count(counts.named), count(counts.overflows), count(counts.sweeps), count(counts.addedSweeps), count(counts.sweepFailures), count(counts.verified), count(counts.mismatched), count(counts.mismatchedDuring), count(counts.layoutHits), count(counts.layoutMisses), count(counts.layoutEvicted), count(counts.layoutVerified), count(counts.layoutMismatched), count(counts.indexUsed), count(counts.indexAvoided), count(counts.indexRebuilt), count(counts.indexMismatched), static_cast<double>(counts.nanoseconds.load(std::memory_order_relaxed)) / 1e6, phases.c_str());
@@ -9777,6 +9796,7 @@ struct PlannedEntry {
     bool viewCreated = false;
     bool epochMoved = false;
     bool bindKnown = false;
+    bool skipChecked = false;
     PersistOutcome refusal = PersistOutcome::Other;
     std::shared_ptr<Texture> texture;
     TextureKey key{};
@@ -10071,7 +10091,7 @@ void ShaderResources::resolveImageTables() {
                 } catch (const std::runtime_error&) {
                 }
             }
-            PrecompareLookups(candidates);
+            PrecompareLookups(candidates, RuntimeSwitches::Set(RuntimeSwitch::NoCompareAheadByBytes) ? ParallelTableMinimumEntries : TableBuildMinimumCompares);
         };
         const auto buildPersistent = [&](PersistentStore& store, const TableState& state) {
             const auto started = std::chrono::steady_clock::now();
@@ -10336,6 +10356,7 @@ void ShaderResources::resolveImageTables() {
                             continue;
                         }
                         entry.plan = Plan::Compared;
+                        entry.verify = verify && (element + build) % persistentVerifyRotation.load(std::memory_order_relaxed) == 0;
                         synthElement(element) = record.element;
                         ++compares;
                     } else {
@@ -10459,7 +10480,19 @@ void ShaderResources::resolveImageTables() {
                 if (proved.empty()) proved.assign(binding.count, nullptr);
                 SkipComparedLookups(synth, proved);
                 for (std::uint32_t element = 0; element < binding.count; ++element) {
-                    if (planned[element].plan == Plan::Compared && proved[element] == nullptr) demote(element, PersistentMiss::Refused, PersistOutcome::ComparedProofRefused);
+                    auto& entry = planned[element];
+                    if (entry.plan != Plan::Compared) continue;
+                    if (proved[element] == nullptr) {
+                        demote(element, PersistentMiss::Refused, PersistOutcome::ComparedProofRefused);
+                    } else if (entry.verify) {
+                        entry.resource = synth.elements[element].resource;
+                        entry.guestBytes = synth.elements[element].guestBytes;
+                        entry.texture = std::move(proved[element]);
+                        synth.elements[element] = ReusedTableElement{};
+                        entry.plan = Plan::Resolve;
+                        entry.miss = PersistentMiss::Verify;
+                        entry.skipChecked = true;
+                    }
                 }
             }
             if (probe.Active()) {
@@ -10530,6 +10563,9 @@ void ShaderResources::resolveImageTables() {
             std::uint64_t verified = 0;
             std::uint64_t mismatched = 0;
             std::uint64_t mismatchedDuring = 0;
+            std::uint64_t skipsVerified = 0;
+            std::uint64_t skipsMismatched = 0;
+            std::uint64_t skipsMismatchedDuring = 0;
             std::uint64_t checksReused = 0;
             std::uint64_t checksRedone = 0;
             std::uint64_t checksDiffered = 0;
@@ -10608,7 +10644,16 @@ void ShaderResources::resolveImageTables() {
                 ProvedEntry resolved;
                 auto message = resolveEntry(element, words, &resolved);
                 if (resolved.looked && !representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, resolved.resource);
-                if (entry.verify) {
+                if (entry.skipChecked) {
+                    ++skipsVerified;
+                    if (resolved.texture == nullptr || resolved.texture != entry.texture) {
+                        const auto count = ++skipsMismatched + persistent.skipsMismatched.load(std::memory_order_relaxed);
+                        const auto bytes = static_cast<std::size_t>(entry.guestBytes);
+                        const bool during = GuestMemory::NewestStamp(entry.resource.baseAddress, bytes) > buildGeneration || Recorder::SnapshotWriteOverlaps(entry.resource.baseAddress, bytes) || GuestWritesQueuedIn(entry.resource.baseAddress, bytes);
+                        if (during) ++skipsMismatchedDuring;
+                        if (count <= PersistentReportedMismatches) AgcDriver::ProfilePrint_nid_no_patch("[persistent-tables] COMPARE SKIP MISMATCH: entry %u at 0x%llx (%llu bytes): the skip served the texture %p, a full resolve returns %p%s\n", element, static_cast<unsigned long long>(entry.resource.baseAddress), static_cast<unsigned long long>(entry.guestBytes), static_cast<const void*>(entry.texture.get()), static_cast<const void*>(resolved.texture.get()), during ? " (a write over it is stamped or pending since the build began)" : "");
+                    }
+                } else if (entry.verify) {
                     ++verified;
                     if (resolved.texture == nullptr || resolved.texture != entry.texture) {
                         const auto count = ++mismatched + persistent.mismatched.load(std::memory_order_relaxed);
@@ -10814,6 +10859,9 @@ void ShaderResources::resolveImageTables() {
             if (verified != 0) persistent.verified.fetch_add(verified, std::memory_order_relaxed);
             if (mismatched != 0) persistent.mismatched.fetch_add(mismatched, std::memory_order_relaxed);
             if (mismatchedDuring != 0) persistent.mismatchedDuring.fetch_add(mismatchedDuring, std::memory_order_relaxed);
+            if (skipsVerified != 0) persistent.skipsVerified.fetch_add(skipsVerified, std::memory_order_relaxed);
+            if (skipsMismatched != 0) persistent.skipsMismatched.fetch_add(skipsMismatched, std::memory_order_relaxed);
+            if (skipsMismatchedDuring != 0) persistent.skipsMismatchedDuring.fetch_add(skipsMismatchedDuring, std::memory_order_relaxed);
             if (checksReused != 0) persistent.checksReused.fetch_add(checksReused, std::memory_order_relaxed);
             if (checksRedone != 0) persistent.checksRedone.fetch_add(checksRedone, std::memory_order_relaxed);
             if (checksDiffered != 0) persistent.checksDiffered.fetch_add(checksDiffered, std::memory_order_relaxed);
@@ -11456,6 +11504,8 @@ PersistentTableStats PersistentTableCounted() {
     stats.sweeps = load(counts.sweeps);
     stats.verified = load(counts.verified);
     stats.mismatched = load(counts.mismatched);
+    stats.skipsVerified = load(counts.skipsVerified);
+    stats.skipsMismatched = load(counts.skipsMismatched);
     stats.offKeyViews = load(counts.offKeyViews);
     stats.records = load(counts.records);
     stats.layoutHits = load(counts.layoutHits);
@@ -11498,7 +11548,7 @@ void ClearPersistentTablesForTest() {
 
 ImageTableReuseCounts ImageTableReuses() {
     const auto& counters = TextureCounts();
-    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), TableCounts().precompareCompared.load(std::memory_order_relaxed), TableCounts().precompareUsed.load(std::memory_order_relaxed), TableCounts().lookupsSkipped.load(std::memory_order_relaxed), TableCounts().stampsChecked[StampLookup].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampTable].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampRevalidate].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampMemo].load(std::memory_order_relaxed), TableCounts().stampsStale[StampLookup].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampTable].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampRevalidate].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampMemo].load(std::memory_order_relaxed), TableCounts().stampsRaced.load(std::memory_order_relaxed), TableCounts().stampsSkipped.load(std::memory_order_relaxed), TableCounts().viewsProved.load(std::memory_order_relaxed), TableCounts().viewsVerified.load(std::memory_order_relaxed), TableCounts().viewsMismatched.load(std::memory_order_relaxed), TableCounts().viewsProvedDcc.load(std::memory_order_relaxed), TableCounts().viewsOverlapping.load(std::memory_order_relaxed), TableCounts().viewsNested.load(std::memory_order_relaxed)};
+    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), TableCounts().precompareCompared.load(std::memory_order_relaxed), TableCounts().precompareUsed.load(std::memory_order_relaxed), TableCounts().lookupsSkipped.load(std::memory_order_relaxed), TableCounts().stampsChecked[StampLookup].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampTable].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampRevalidate].load(std::memory_order_relaxed) + TableCounts().stampsChecked[StampMemo].load(std::memory_order_relaxed), TableCounts().stampsStale[StampLookup].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampTable].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampRevalidate].load(std::memory_order_relaxed) + TableCounts().stampsStale[StampMemo].load(std::memory_order_relaxed), TableCounts().stampsRaced.load(std::memory_order_relaxed), TableCounts().stampsSkipped.load(std::memory_order_relaxed), TableCounts().viewsProved.load(std::memory_order_relaxed), TableCounts().viewsVerified.load(std::memory_order_relaxed), TableCounts().viewsMismatched.load(std::memory_order_relaxed), TableCounts().viewsProvedDcc.load(std::memory_order_relaxed), TableCounts().viewsOverlapping.load(std::memory_order_relaxed), TableCounts().viewsNested.load(std::memory_order_relaxed), TableCounts().precompareRuns.load(std::memory_order_relaxed), TableCounts().precompareVerified.load(std::memory_order_relaxed), TableCounts().precompareVerifyDiffered.load(std::memory_order_relaxed)};
 }
 
 void ShaderResources::finishImageTables() {

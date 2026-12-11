@@ -65,6 +65,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PERSIST_WRITE_BACK_SKIP",
     "APS5_NO_PERSIST_SAMPLER_KEY",
     "APS5_NO_PERSIST_SCRATCH_REUSE",
+    "APS5_NO_COMPARE_AHEAD_BY_BYTES",
 };
 
 struct SwitchValues {
@@ -118,6 +119,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_PERSIST_WRITE_BACK_SKIP") != nullptr,
             std::getenv("APS5_NO_PERSIST_SAMPLER_KEY") != nullptr,
             std::getenv("APS5_NO_PERSIST_SCRATCH_REUSE") != nullptr,
+            std::getenv("APS5_NO_COMPARE_AHEAD_BY_BYTES") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
