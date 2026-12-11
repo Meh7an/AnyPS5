@@ -11,14 +11,19 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <ranges>
 #include <stdexcept>
 #include <functional>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <string_view>
 #include <vector>
@@ -578,6 +583,119 @@ enum class DescriptorRole {
     ImageStorageTable
 };
 
+inline std::uint64_t HashListBytes(const unsigned char* data, std::size_t bytes) {
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    std::array<std::uint64_t, 4> lanes{0x9e3779b97f4a7c15ull, 0xff51afd7ed558ccdull, 0xc4ceb9fe1a85ec53ull, 0x2545f4914f6cdd1dull};
+    std::size_t offset = 0;
+    for (; offset + 32u <= bytes; offset += 32u) {
+        for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+            std::uint64_t chunk = 0;
+            std::memcpy(&chunk, data + offset + lane * 8u, 8u);
+            lanes[lane] = std::rotl((lanes[lane] ^ chunk) * multiplier, 29);
+        }
+    }
+    for (; offset < bytes; ++offset) lanes[offset % lanes.size()] = (lanes[offset % lanes.size()] ^ data[offset]) * multiplier;
+    std::uint64_t hash = bytes * multiplier;
+    for (const auto lane : lanes) hash = std::rotl((hash ^ lane) * 0xff51afd7ed558ccdull, 31);
+    return hash ^ (hash >> 33u);
+}
+
+template <typename T>
+class SharedList {
+    static_assert(std::has_unique_object_representations_v<T>);
+
+public:
+    using value_type = T;
+    using iterator = typename std::vector<T>::iterator;
+    using const_iterator = typename std::vector<T>::const_iterator;
+    static constexpr std::size_t SharedFromBytes = 4096;
+
+    SharedList() = default;
+    SharedList(std::vector<T> values) : own(std::move(values)) {}
+    SharedList(std::initializer_list<T> values) : own(values) {}
+
+    [[nodiscard]] const std::vector<T>& Values() const { return pooled == nullptr ? own : *pooled; }
+    [[nodiscard]] std::vector<T>& Mutable() {
+        if (pooled != nullptr) {
+            own = *pooled;
+            pooled.reset();
+        }
+        return own;
+    }
+    operator const std::vector<T>&() const { return Values(); }
+
+    [[nodiscard]] std::size_t size() const { return Values().size(); }
+    [[nodiscard]] std::size_t capacity() const { return Values().capacity(); }
+    [[nodiscard]] bool empty() const { return Values().empty(); }
+    [[nodiscard]] const T* data() const { return Values().data(); }
+    [[nodiscard]] T* data() { return Mutable().data(); }
+    [[nodiscard]] const_iterator begin() const { return Values().begin(); }
+    [[nodiscard]] const_iterator end() const { return Values().end(); }
+    [[nodiscard]] iterator begin() { return Mutable().begin(); }
+    [[nodiscard]] iterator end() { return Mutable().end(); }
+    [[nodiscard]] const T& operator[](std::size_t index) const { return Values()[index]; }
+    [[nodiscard]] T& operator[](std::size_t index) { return Mutable()[index]; }
+    [[nodiscard]] const T& at(std::size_t index) const { return Values().at(index); }
+    [[nodiscard]] T& at(std::size_t index) { return Mutable().at(index); }
+    [[nodiscard]] const T& front() const { return Values().front(); }
+    [[nodiscard]] T& front() { return Mutable().front(); }
+    [[nodiscard]] const T& back() const { return Values().back(); }
+    [[nodiscard]] T& back() { return Mutable().back(); }
+
+    void push_back(const T& value) { Mutable().push_back(value); }
+    void pop_back() { Mutable().pop_back(); }
+    iterator insert(const_iterator where, std::initializer_list<T> values) { return Mutable().insert(where, values); }
+    void reserve(std::size_t count) { Mutable().reserve(count); }
+    void resize(std::size_t count) { Mutable().resize(count); }
+    void resize(std::size_t count, const T& value) { Mutable().resize(count, value); }
+    void assign(std::size_t count, const T& value) { Mutable().assign(count, value); }
+    template <typename TIterator>
+    void assign(TIterator first, TIterator last) { Mutable().assign(first, last); }
+    template <typename... TArguments>
+    iterator insert(const_iterator where, TArguments&&... arguments) { return Mutable().insert(where, std::forward<TArguments>(arguments)...); }
+    void clear() {
+        pooled.reset();
+        own.clear();
+    }
+
+    void Share() {
+        static const bool disabled = std::getenv("APS5_NO_SHARED_TABLE_LISTS") != nullptr;
+        const auto bytes = own.size() * sizeof(T);
+        if (disabled || pooled != nullptr || bytes < SharedFromBytes) return;
+        static std::mutex mutex;
+        static std::unordered_multimap<std::uint64_t, std::weak_ptr<const std::vector<T>>> pool;
+        static std::size_t sweepAt = 256;
+        const auto hash = HashListBytes(reinterpret_cast<const unsigned char*>(own.data()), bytes);
+        std::shared_ptr<const std::vector<T>> held;
+        {
+            std::lock_guard lock(mutex);
+            for (auto [entry, last] = pool.equal_range(hash); entry != last && held == nullptr; ++entry) {
+                if (auto candidate = entry->second.lock(); candidate != nullptr && candidate->size() == own.size()) held = std::move(candidate);
+            }
+        }
+        if (held != nullptr && std::memcmp(held->data(), own.data(), bytes) == 0) {
+            pooled = std::move(held);
+            std::vector<T>().swap(own);
+            return;
+        }
+        pooled = std::make_shared<const std::vector<T>>(std::move(own));
+        std::vector<T>().swap(own);
+        std::lock_guard lock(mutex);
+        if (pool.size() >= sweepAt) {
+            std::erase_if(pool, [](const auto& entry) { return entry.second.expired(); });
+            sweepAt = std::max<std::size_t>(256, pool.size() * 2u);
+        }
+        pool.emplace(hash, pooled);
+    }
+
+    friend bool operator==(const SharedList& left, const SharedList& right) { return left.Values() == right.Values(); }
+    friend bool operator==(const SharedList& left, const std::vector<T>& right) { return left.Values() == right; }
+
+private:
+    std::vector<T> own;
+    std::shared_ptr<const std::vector<T>> pooled;
+};
+
 class ElementFlags {
 public:
     class reference {
@@ -715,7 +833,7 @@ struct DescriptorBinding {
     std::uint32_t descriptorSet;
     std::uint32_t binding;
     std::uint32_t count;
-    std::vector<std::uint32_t> guestDescriptor;
+    SharedList<std::uint32_t> guestDescriptor;
     bool readOnly = false;
     std::optional<DescriptorImageShape> imageShape;
     ElementFlags samplerDepthCompare;
@@ -725,7 +843,7 @@ struct DescriptorBinding {
     ElementFlags imageAtomic;
     ElementFlags imageAtomic64;
     ElementFlags imageUintStorage;
-    std::vector<DescriptorImageShape> imageShapes;
+    SharedList<DescriptorImageShape> imageShapes;
     // Guest buffer elements the shader updates atomically (one entry per element of a GuestBuffers
     // binding, empty otherwise). An atomic on a host-imported range is a serialized PCIe round trip
     // (~0.4-0.5 us each on NVIDIA), so a driver may keep these elements in device-local memory.
@@ -741,7 +859,7 @@ struct DescriptorBinding {
     ElementFlags samplerCoordinatesIgnored;
     ElementFlags imageUnnormalized;
     ElementFlags imageUnnormalizedBaseLevel;
-    std::vector<std::uint64_t> imageSamplers;
+    SharedList<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<ImageOverwrite> imageOverwrites;
@@ -1061,7 +1179,7 @@ struct ShaderInvocation {
     std::vector<VertexAttribute> vertexAttributes;
     std::uint64_t userDataRegisterReads = 0;
     std::uint32_t poisonedSrtReads = 0;
-    std::vector<ImageTableEntryPoison> imageTablePoison;
+    SharedList<ImageTableEntryPoison> imageTablePoison;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
     std::uint64_t imageTableShader = 0;

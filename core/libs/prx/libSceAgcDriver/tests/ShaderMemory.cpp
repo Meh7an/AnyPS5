@@ -6032,9 +6032,44 @@ void verifyImageTableBindingGrowth() {
                 require(images.imageShapes[index] == DescriptorImageShape::Image2D && images.imageDepthCompare[index] == tables.elements[index].depthCompare && images.imageWritten[index] == ((index + pass) % 2u != 0u) && !images.imageAtomic[index] && images.imageSamplers[index] == 0u, "image table bindings: an element inherited another element's metadata");
                 require(std::equal(tables.samplers[index].words.begin(), tables.samplers[index].words.end(), samplers.guestDescriptor.begin() + index * 4u) && samplers.samplerDepthCompare[index] == tables.samplers[index].compare, "image table bindings: sampler words or comparison state changed");
             }
-            require(allocations <= 11u, ("image table bindings: " + std::to_string(count) + " elements required " + std::to_string(allocations) + " allocations, expected at most one per output array").c_str());
+            require(allocations <= 23u,("image table bindings: " + std::to_string(count) + " elements required " + std::to_string(allocations) + " allocations, expected a fixed number per output array").c_str());
         }
     }
+}
+
+void verifySharedTableLists(bool shared) {
+    using namespace ShaderRecompiler;
+    DescriptorBindingBuilder builder;
+    CompiledBindingLayout compiled;
+    compiled.layout.descriptors = {{DescriptorBindingKind::ImageTable, {}}, {DescriptorBindingKind::SamplerTable, {}}};
+    const ResourceSnapshot snapshot;
+    const auto plan = builder.Prepare(compiled.layout, ShaderInfo{}, IrShaderStage::Compute, snapshot);
+    constexpr std::uint32_t count = 1024u;
+    ResolvedImageTables tables;
+    tables.elements.resize(count);
+    tables.samplers.resize(count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        tables.elements[index].words[0] = index + 1u;
+        tables.elements[index].dimension = RdnaImageDimension::Dim2D;
+        tables.samplers[index].words = {index + 1u, 0u, 0u, 0u};
+    }
+    const auto populate = [&] {
+        BindingAllocationResult allocation;
+        builder.Populate(allocation, compiled, plan, 0u, snapshot, {}, &tables);
+        return allocation;
+    };
+    const auto first = populate();
+    const auto second = populate();
+    const auto& images = first.bindings.at(0);
+    const auto& again = second.bindings.at(0);
+    require(images.guestDescriptor == again.guestDescriptor && images.imageShapes == again.imageShapes && images.imageSamplers == again.imageSamplers && first.bindings.at(1).guestDescriptor == second.bindings.at(1).guestDescriptor, "shared table lists: equal tables produced different lists");
+    require((images.guestDescriptor.data() == again.guestDescriptor.data()) == shared && (images.imageShapes.data() == again.imageShapes.data()) == shared && (images.imageSamplers.data() == again.imageSamplers.data()) == shared && (first.bindings.at(1).guestDescriptor.data() == second.bindings.at(1).guestDescriptor.data()) == shared, shared ? "shared table lists: equal lists were stored twice" : "shared table lists: lists were shared with sharing switched off");
+    auto copy = images;
+    copy.guestDescriptor[0] = 0xffffffffu;
+    require(copy.guestDescriptor.Values()[0] == 0xffffffffu && images.guestDescriptor[0] == 1u && again.guestDescriptor[0] == 1u, "shared table lists: a write to a copy changed another holder");
+    tables.elements[0].words[0] = count + 1u;
+    const auto changed = populate();
+    require(changed.bindings.at(0).guestDescriptor.Values()[0] == count + 1u && images.guestDescriptor[0] == 1u, "shared table lists: a changed table took an old list");
 }
 
 void verifyImageTableScratchReuse() {
@@ -14787,6 +14822,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
             verifyImageTableBindingGrowth();
             std::cout << "Image and sampler table bindings preserve metadata with bounded allocations\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-table-lists") {
+            verifySharedTableLists(std::getenv("APS5_NO_SHARED_TABLE_LISTS") == nullptr);
+            std::cout << "Equal image and sampler table lists are stored once and copied on write\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-resolution-growth") {

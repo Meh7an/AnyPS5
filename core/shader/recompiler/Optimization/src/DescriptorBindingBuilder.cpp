@@ -888,6 +888,12 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             }
         }
 
+        if (physical.role == DescriptorRole::ImageTable || physical.role == DescriptorRole::ImageStorageTable || physical.role == DescriptorRole::SamplerTable || physical.role == DescriptorRole::ImageTableMap) {
+            physical.guestDescriptor.Share();
+            physical.imageShapes.Share();
+            physical.imageSamplers.Share();
+        }
+
         bindings.push_back(std::move(physical));
     }
 

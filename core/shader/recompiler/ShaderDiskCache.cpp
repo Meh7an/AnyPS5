@@ -637,7 +637,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Flags(binding.imageAtomic);
     writer.Flags(binding.imageAtomic64);
     writer.Flags(binding.imageUintStorage);
-    writer.List(binding.imageShapes, [](Writer& out, DescriptorImageShape shape) { out.Value(shape); });
+    writer.List(binding.imageShapes.Values(), [](Writer& out, DescriptorImageShape shape) { out.Value(shape); });
     writer.Flags(binding.bufferAtomic);
     writer.Flags(binding.bufferWritten);
     writer.Flags(binding.samplerUnnormalized);
@@ -657,7 +657,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Value(binding.descriptorSet);
     reader.Value(binding.binding);
     reader.Value(binding.count);
-    reader.Values(binding.guestDescriptor);
+    reader.Values(binding.guestDescriptor.Mutable());
     reader.Value(binding.readOnly);
     const bool hasShape = reader.Get<bool>();
     const auto shape = reader.Get<DescriptorImageShape>();
@@ -668,7 +668,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.imageAtomic);
     reader.Flags(binding.imageAtomic64);
     reader.Flags(binding.imageUintStorage);
-    reader.List(binding.imageShapes, 4, [](Reader& in, DescriptorImageShape& shape) { in.Value(shape); });
+    reader.List(binding.imageShapes.Mutable(), 4, [](Reader& in, DescriptorImageShape& shape) { in.Value(shape); });
     reader.Flags(binding.bufferAtomic);
     reader.Flags(binding.bufferWritten);
     reader.Flags(binding.samplerUnnormalized);
@@ -676,7 +676,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.imageUnnormalizedBaseLevel);
     reader.Flags(binding.samplerIntegerBorder);
     reader.Flags(binding.samplerCoordinatesIgnored);
-    reader.Values(binding.imageSamplers);
+    reader.Values(binding.imageSamplers.Mutable());
     reader.Flags(binding.bufferRead);
     reader.Values(binding.bufferExtent);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
@@ -849,7 +849,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
     });
     writer.Value(invocation.userDataRegisterReads);
     writer.Value(invocation.poisonedSrtReads);
-    writer.List(invocation.imageTablePoison, [](Writer& out, const ImageTableEntryPoison& poison) {
+    writer.List(invocation.imageTablePoison.Values(), [](Writer& out, const ImageTableEntryPoison& poison) {
         for (const auto word : poison.words) out.Value(word);
         out.Value(poison.dwordCount);
         out.Value(poison.resource);
@@ -890,7 +890,7 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.userDataRegisterReads);
     reader.Value(invocation.poisonedSrtReads);
-    reader.List(invocation.imageTablePoison, 44, [](Reader& in, ImageTableEntryPoison& poison) {
+    reader.List(invocation.imageTablePoison.Mutable(), 44, [](Reader& in, ImageTableEntryPoison& poison) {
         for (auto& word : poison.words) in.Value(word);
         in.Value(poison.dwordCount);
         in.Value(poison.resource);
@@ -1757,6 +1757,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_LAYOUT_PAIR",
     "APS5_NO_BUFFER_SUBSTITUTES",
     "APS5_NO_RESULT_MEMO",
+    "APS5_NO_SHARED_TABLE_LISTS",
     "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",

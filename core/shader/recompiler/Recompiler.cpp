@@ -1833,6 +1833,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (!tables.map.empty()) {
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
+        result.imageTablePoison.Share();
         result.imageTableRanges = snapshot.tables.ranges;
         result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
         for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
@@ -2194,6 +2195,11 @@ std::uint64_t vectorBytes(const std::vector<bool>& values) {
 
 std::uint64_t vectorBytes(const ElementFlags& values) {
     return values.size() > 64u ? (static_cast<std::uint64_t>(values.size()) + 7u) / 8u : 0u;
+}
+
+template <typename T>
+std::uint64_t vectorBytes(const SharedList<T>& values) {
+    return vectorBytes(values.Values());
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
