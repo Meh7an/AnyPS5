@@ -14448,8 +14448,8 @@ public:
     CoverPass(const CoverPass&) = delete;
     CoverPass& operator=(const CoverPass&) = delete;
 
-    bool Draw(Recorder& recorder) const {
-        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+    bool Draw(Recorder& recorder, bool forced = false) const {
+        const auto start = recorder.StartDrawPass(PassKey, forced, false, PassAccess{});
         const bool continued = start.continued;
         const auto commands = start.commands;
         if (!continued) {
@@ -15317,6 +15317,89 @@ void passContentsTests(const Device& device) {
     Require(cover.Draw(recorder), "an inline draw did not continue the inline pass begun after a secondary one");
     recorder.Submit();
     recorder.Sync();
+}
+
+constexpr const char* PassCloseThread = "pass close reasons";
+
+std::array<std::uint64_t, PassBreakCount> passCloses() {
+    const auto threads = AgcDriver::PerformanceTrace::ThreadTotals();
+    Require(threads.has_value(), "the trace totals cannot be read");
+    std::array<std::uint64_t, PassBreakCount> closes{};
+    for (const auto& thread : *threads) {
+        if (thread.name != PassCloseThread) continue;
+        for (const auto& entry : thread.totals) {
+            for (std::size_t i = 0; i < PassBreakCount; ++i) {
+                if (std::string_view(entry.scope) == PassBreakScopeNames[i]) closes[i] += entry.count;
+            }
+        }
+    }
+    return closes;
+}
+
+void expectClosedBy(const std::array<std::uint64_t, PassBreakCount>& before, PassBreak reason, const std::string& what) {
+    const auto after = passCloses();
+    std::string counted;
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        if (after[i] != before[i]) counted += std::string(" ") + PassBreakScopeNames[i] + " " + std::to_string(after[i] - before[i]);
+    }
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        const std::uint64_t expected = i == static_cast<std::size_t>(reason) ? 1u : 0u;
+        Require(after[i] - before[i] == expected, what + " was not counted once as " + PassBreakScopeNames[static_cast<std::size_t>(reason)] + ":" + (counted.empty() ? std::string(" nothing") : counted));
+    }
+}
+
+void passCloseReasonTests(const Device& device) {
+    using AgcDriver::PerformanceTrace;
+    Require(!PerformanceTrace::Configured(), "the pass close reason test runs with APS5_TRACE_* set");
+    PerformanceTrace::SetOverlayTotals(true);
+    PerformanceTrace::BindThread(PassCloseThread);
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    Require(!cover.Draw(recorder), "the first draw of a batch continued a pass");
+    auto before = passCloses();
+    Require(!cover.Draw(recorder, true), "a forced draw continued the open pass");
+    expectClosedBy(before, PassBreak::Forced, "the close of a pass by a forced draw");
+    before = passCloses();
+    recorder.Commands();
+    expectClosedBy(before, PassBreak::Command, "the close of a pass by a command");
+    Require(!cover.Draw(recorder), "a draw after a command continued a pass");
+    before = passCloses();
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, {}, {}, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "a dispatch joined a run while none was open");
+    expectClosedBy(before, PassBreak::Dispatch, "the close of a pass by a dispatch");
+    Require(!cover.Draw(recorder), "a draw after a dispatch continued a pass");
+    constexpr std::uint64_t KeyAddress = 0x7e0000000000ull;
+    auto keys = std::make_shared<Buffer>(context, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    recorder.Keep(keys);
+    recorder.QueueKeyStore(keys->Handle(), 0, 256, nullptr, KeyAddress, KeyAddress + 256);
+    Require(recorder.RenderPassOpen(), "queueing a DCC key store closed the open pass");
+    before = passCloses();
+    recorder.FlushKeyStores();
+    expectClosedBy(before, PassBreak::Metadata, "the close of a pass by a DCC key store run");
+    for (const auto kind : {PassBreak::Copy, PassBreak::Fill, PassBreak::WriteBack, PassBreak::Upload, PassBreak::Draw}) {
+        Require(!cover.Draw(recorder), std::string("a draw after a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command continued a pass");
+        before = passCloses();
+        recorder.Commands(kind);
+        expectClosedBy(before, kind, std::string("the close of a pass by a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command");
+    }
+    recorder.Submit();
+    recorder.Sync();
+    recorder.CountSamples();
+    Require(!cover.Draw(recorder), "the first counted draw of a batch continued a pass");
+    bool segmentClosed = false;
+    for (int draw = 0; draw < 1024 && !segmentClosed; ++draw) {
+        recorder.EndPassSamples();
+        before = passCloses();
+        segmentClosed = !cover.Draw(recorder);
+    }
+    if (segmentClosed) expectClosedBy(before, PassBreak::Segment, "the close of a pass by a draw with no free occlusion segment");
+    else std::cout << "occlusion samples are not counted in segments: the segment close is not tested\n";
+    recorder.EndPassSamples();
+    recorder.Submit();
+    recorder.Sync();
+    PerformanceTrace::SetOverlayTotals(false);
 }
 
 void cmaskPassTests(const Device& device, Recorder& recorder) {
@@ -20329,7 +20412,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     static_cast<void>(recorder.Commands());
     recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), accesses);
     bool overlapped = true;
-    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped));
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped, PassBreak::Dispatch));
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
@@ -20952,6 +21035,15 @@ int main(int argc, char** argv) {
             }
             passContentsTests(device);
             std::cout << "Pass contents tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-close-reasons-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passCloseReasonTests(device);
+            std::cout << "Pass close reason tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--uncounted-passes-only") {

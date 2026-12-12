@@ -409,6 +409,7 @@ private:
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
+        if (value.bindlessImages) append(key, value.bindlessImages);
     }
 };
 
