@@ -5473,6 +5473,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     std::size_t next = 0;
     for (const auto& [from, to] : stores) {
         auto at = from;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
         while (next < merged.size() && merged[next].second <= at) ++next;
         for (auto index = next; index < merged.size() && merged[index].first < to && at < to; ++index) {
             const auto cutFrom = std::max(at, merged[index].first);
@@ -5503,6 +5504,12 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
         for (std::uint32_t layer = first; layer < first + count && layer < layerUnmapped.size(); ++layer) layerUnmapped[layer] = false;
         anyUnmapped.store(std::find(layerUnmapped.begin(), layerUnmapped.end(), true) != layerUnmapped.end(), std::memory_order_release);
     }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
+        }
     if (count != 0 && !anyLayerPending()) holdsClearFill = false;
     if (count != 0) {
         const auto begin = layerBegin(first);
