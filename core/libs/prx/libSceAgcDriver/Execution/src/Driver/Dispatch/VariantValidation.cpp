@@ -77,7 +77,7 @@ bool Driver::syncPendingRuns(std::uint64_t program, std::uint32_t queue, const S
         if (!sampling) sampling.emplace(siteSampling() ? evidenceValidations : evidenceReads);
         std::uint64_t ValidateCounters::*reason = &ValidateCounters::syncedOff;
         const bool dependency = linking != nullptr && linking->Overlaps(region.guestAddress, region.bytes.size());
-        const auto policy = validateSkipEnabled() && !dependency ? classifyPendingWrite(region.guestAddress, region.bytes.size(), reason, pending) : Policy::Sync;
+        const auto policy = validateSkipEnabled() && !dependency ? orderPendingWrite(region.guestAddress, region.bytes.size(), reason, pending) : Policy::Sync;
         if (policy != Policy::Sync) continue;
         if (validateSkipEnabled() && (validateLegacy() ? !GuestMemory::EqualsCommittedUnsynced(region.guestAddress, region.bytes) : GuestMemory::CompareMapped(region.guestAddress, region.bytes) != GuestMemory::Compare::Equal)) {
             if (profile) {
@@ -131,7 +131,7 @@ EntryOutcome Driver::validateVariant(std::uint64_t program, std::uint32_t queue,
         auto& pipeline = DrawPipeline::Queue0();
         if (pipeline.Busy() && pipeline.OverlapsAny(variant.runs)) {
             if (!knownValueVerify() && QueuedWritesOver(pipeline, regions) == QueuedOverlap::Stored) return EntryOutcome::QueuedStores;
-            pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "variant_runs");
+            pipeline.DrainWrites(variant.runs, DrawPipeline::DrainReason::Capture, 0x100, "variant_runs");
         }
     }
     const bool masked = live != nullptr && !variant.dataPositions.empty();

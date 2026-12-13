@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <algorithm>
 #include <array>
@@ -510,7 +511,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!UnclampedBlend(merged)) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -834,9 +835,20 @@ bool shadesPerSample(const ShaderRecompiler::RecompileResult& program) {
     return false;
 }
 
+struct CachedPipelinesOnlyTag;
+
+bool HeapPipelineLibraries() {
+    static const bool enabled = std::getenv("APS5_NO_HEAP_PIPELINE_LIBRARIES") == nullptr;
+    return enabled;
+}
+
+bool refusesLibraries(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    return (BindlessHeapStages(shaders) != 0u && !HeapPipelineLibraries()) || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders);
+}
+
 bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State& state, const VertexInputLayout& input, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, bool narrow) {
     using Stage = ShaderRecompiler::ShaderStage;
-    if (!context.graphicsPipelineLibrary || state.rasterizerDiscard || context.pipelineExecutableInfo || BindlessHeapStages(shaders) != 0u || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
+    if (!context.graphicsPipelineLibrary || state.rasterizerDiscard || context.pipelineExecutableInfo || refusesLibraries(context, state, shaders)) return false;
     keys = {};
     for (const auto& shader : shaders) {
         const auto identity = shader.program->Identity();
@@ -932,8 +944,10 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
         appendKey(*key, context.storageImageMultisample);
         appendKey(*key, context.shaderStencilExport);
     }
+    const auto heapStages = BindlessHeapStages(shaders);
     if (!resources.split) {
         appendKey(keys.layout, pushStagesOf(context));
+        appendKey(keys.layout, heapStages);
         for (const auto word : resources.mainKey) appendKey(keys.layout, word);
         keys.preRasterizationLayout = keys.fragmentLayout = keys.layout;
         return true;
@@ -942,6 +956,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
         appendKey(key, ~0u);
         appendKey(key, sets);
         appendKey(key, pushStagesOf(context));
+        appendKey(key, heapStages);
         if ((sets & 1u) != 0u) {
             appendKey(key, resources.mainKey.size());
             for (const auto word : resources.mainKey) appendKey(key, word);
@@ -1059,7 +1074,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = heap.EmptyLayout();
             }
             setLayouts[ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet] = heap.Layout(heapStages);
-            layoutInfo.flags = 0;
+            if (!HeapPipelineLibraries()) layoutInfo.flags = 0;
             layoutInfo.setLayoutCount = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u;
         }
         layoutInfo.pSetLayouts = setLayouts.data();
@@ -1218,7 +1233,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!UnclampedBlend(merged)) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1248,6 +1263,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::copy(state.blendConstants.begin(), state.blendConstants.end(), blend.blendConstants);
         VkGraphicsPipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pipelineInfo.flags = context.pipelineExecutableInfo ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0;
+        if (CachedPipelinesOnly::Active()) pipelineInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
         if (staticDiscard) std::erase_if(stages, [](const VkPipelineShaderStageCreateInfo& stage) { return stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT; });
         pipelineInfo.stageCount = static_cast<std::uint32_t>(stages.size());
         pipelineInfo.pStages = stages.data();
@@ -1294,17 +1310,17 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
         else {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+            CheckPipelineCreated(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
         }
         if (alternateAlpha) {
             blend.pAttachments = secondChannels.data();
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
+            CheckPipelineCreated(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
         }
         if (state.depthBiasPerFace) {
             raster.cullMode = VK_CULL_MODE_FRONT_BIT;
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
+            CheckPipelineCreated(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -2112,8 +2128,38 @@ void awaitDeferredBuilds(VkDevice device) {
 
 }
 
+bool BuildsWholePipelineAhead(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    static const bool enabled = std::getenv("APS5_NO_PIPELINES_AHEAD") == nullptr;
+    return enabled && context.graphicsPipelineLibrary && !state.rasterizerDiscard && !context.pipelineExecutableInfo && std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr; }) && (BindlessHeapStages(shaders) != 0u || refusesLibraries(context, state, shaders));
+}
+
+CachedPipelinesOnly::CachedPipelinesOnly() : previous(HostThreadSlot<bool, CachedPipelinesOnlyTag>::Get()) {
+    HostThreadSlot<bool, CachedPipelinesOnlyTag>::Set(true);
+}
+
+CachedPipelinesOnly::~CachedPipelinesOnly() {
+    HostThreadSlot<bool, CachedPipelinesOnlyTag>::Set(previous);
+}
+
+bool CachedPipelinesOnly::Active() {
+    return HostThreadSlot<bool, CachedPipelinesOnlyTag>::Get();
+}
+
+std::size_t CollectedPipelineWords() {
+    static const std::size_t words = [] {
+        const char* value = std::getenv("APS5_COLLECT_PIPELINES");
+        return value != nullptr ? static_cast<std::size_t>(std::strtoull(value, nullptr, 10)) : std::size_t{0};
+    }();
+    return words;
+}
+
+void CheckPipelineCreated(VkResult result, const char* operation) {
+    if (result == VK_PIPELINE_COMPILE_REQUIRED) throw PipelineCompileRequired(std::string("AGC graphics: ") + operation + ": the pipeline is not cached");
+    Check(result, operation);
+}
+
 bool DefersPipelineBuild(std::span<const CompiledShader> shaders) {
-    const auto threshold = deferredPipelineWords();
+    const auto threshold = CollectedPipelineWords() != 0 ? CollectedPipelineWords() : deferredPipelineWords();
     if (threshold == 0 || pipelineCacheDisabled()) return false;
     std::size_t words = 0;
     for (const auto& shader : shaders) {
@@ -2146,6 +2192,22 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         synchronous = builds.failed.erase(hash) != 0;
     }
     if (synchronous) return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
+    if (CollectedPipelineWords() != 0) {
+        try {
+            const CachedPipelinesOnly cachedOnly;
+            return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
+        } catch (const PipelineCompileRequired&) {
+        }
+        {
+            std::lock_guard lock(builds.mutex);
+            if (!builds.pending.insert(hash).second) return nullptr;
+        }
+        if (PipelineJournalEnabled() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        std::string stages;
+        for (const auto& shader : shaders) stages += " s" + std::to_string(static_cast<int>(shader.stage)) + ":" + std::to_string(shader.program->spirv.size());
+        std::fprintf(stderr, "[collect] graphics pipeline 0x%016llx is not cached, its draws are skipped:%s words\n", static_cast<unsigned long long>(hash), stages.c_str());
+        return nullptr;
+    }
     auto job = std::make_unique<DeferredPipelineBuild>();
     job->context = context;
     job->state = state;

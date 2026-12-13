@@ -558,6 +558,7 @@ public:
         resolution.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         resolution.address = prepared.address;
         resolution.bytes = prepared.bytes;
+        resolution.pinned = borrowed.contains(image) ? 0u : prepared.bytes;
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
@@ -578,6 +579,7 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    std::set<std::uint32_t> borrowed;
 
 private:
     const Images& images;
@@ -1109,6 +1111,74 @@ void liveBudgetTests(const Device& device) {
     std::cout << "live budget: nothing evicted under 64 surfaces, " << counts.evicted << " idle entries evicted when it fell to 16\n";
 }
 
+void borrowedImageTests(const Device& device) {
+    Fixture fixture(device);
+    constexpr std::uint32_t Used = 40u;
+    constexpr std::uint32_t Owned = 10u;
+    for (std::uint32_t image = Owned; image < Used; ++image) fixture.resolver->borrowed.insert(image);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::uint64_t live = 16u * TextureService::PageBytes;
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetSource = [&live] { return live; };
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Used))};
+    service.Serve(served, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    service.Revalidate(recorder);
+    auto counts = service.Totals();
+    Require(counts.pinnedBytes == Owned * TextureService::PageBytes && counts.evicted == 0u, "images that own no memory count against the budget: " + std::to_string(counts.pinnedBytes / TextureService::PageBytes) + " surfaces pinned, " + std::to_string(counts.evicted) + " evicted");
+    live = 4u * TextureService::PageBytes;
+    service.Revalidate(recorder);
+    counts = service.Totals();
+    Require(counts.evicted == 7u && counts.pinnedBytes == 3u * TextureService::PageBytes, "eviction did not take the images that own memory: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes / TextureService::PageBytes) + " surfaces pinned");
+    for (std::uint32_t record = Owned; record < Used; ++record) Require(service.Find(fixture.Key(record)).has_value(), "an image whose removal frees no memory was evicted");
+    recorder.Sync();
+    service.Publish(recorder);
+    std::cout << "borrowed images: " << Used - Owned << " entries without memory of their own never count and are never evicted over the budget\n";
+}
+
+void returningTests(const Device& device) {
+    Fixture fixture(device);
+    constexpr std::uint32_t Used = 32u;
+    constexpr std::uint32_t Budget = 16u;
+    constexpr std::uint32_t Kept = Budget / 16u * 15u;
+    fixture.mask = Used - 1u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    options.budgetBytes = Budget * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    constexpr std::uint32_t Settling = 6u;
+    constexpr std::uint32_t Frames = 16u;
+    std::set<std::uint32_t> always;
+    for (std::uint32_t record = 0; record < Used; ++record) always.insert(record);
+    std::uint64_t misses = 0;
+    for (std::uint32_t frame = 0; frame < Settling + Frames; ++frame) {
+        service.Serve(served, recorder);
+        Advance(recorder);
+        Advance(recorder);
+        const auto before = service.Totals().misses;
+        if (frame >= Settling) std::erase_if(always, [&](std::uint32_t record) { return !service.Find(fixture.Key(record)).has_value(); });
+        fixture.Dispatch(recorder, 0xb00u + frame);
+        Present(service, recorder);
+        if (frame >= Settling) misses += service.Totals().misses - before;
+    }
+    const auto counts = service.Totals();
+    Require(counts.returned != 0u, "no evicted entry was seen coming back");
+    Require(always.size() + 1u >= Kept, "a store too small for the frame kept only " + std::to_string(always.size()) + " of its images from frame to frame, expected " + std::to_string(Kept) + ": the images that come back keep pushing each other out");
+    std::cout << "store too small for the frame: " << always.size() << " of " << Used << " images stay over " << Frames << " frames, " << misses / Frames << " misses a frame\n";
+}
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
@@ -1286,6 +1356,84 @@ void driverTests(const Device& device) {
     }
     recorder.Sync();
     recorder.FlushDeferredReleases();
+}
+
+void unchangedAheadTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto imageInterface = ResourceMaterializer::RegisterBindlessInterface(image, ResourceMaterializer::RuntimeImageModes(image));
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(GuestBlock::Surfaces) * 8u, 0u);
+    for (std::uint32_t record = 0; record < GuestBlock::Surfaces; ++record) {
+        const auto descriptor = GuestDescriptor(block.Surface(record), GuestBlock::SurfaceSide);
+        std::copy(descriptor.begin(), descriptor.end(), words.begin() + static_cast<std::ptrdiff_t>(record) * 8);
+    }
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    const std::array<std::uint64_t, 1> served{service.Register({reinterpret_cast<std::uint64_t>(words.data()), GuestBlock::Surfaces, 32u, {BindlessUse{imageInterface, 0u, {}}}})};
+    service.Serve(served, recorder);
+    recorder.Submit();
+    recorder.Sync();
+    const auto key = [&](std::uint32_t record) { return Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data() + static_cast<std::size_t>(record) * 8u, 8u), imageInterface, 0u); };
+    const auto texels = [&](std::uint32_t record) { return reinterpret_cast<std::uint32_t*>(block.Surface(record)); };
+    const auto rewrite = [&](std::uint32_t record, std::uint32_t change) {
+        volatile std::uint32_t* first = texels(record);
+        *first = *first ^ change;
+    };
+    const auto round = [&](bool ahead) {
+        if (ahead) {
+            gpu.unlock();
+            service.PrepareRevalidation();
+            gpu.lock();
+        }
+        const auto before = service.Totals();
+        service.Revalidate(recorder);
+        auto after = service.Totals();
+        after.stale -= before.stale;
+        after.unchangedAhead -= before.unchangedAhead;
+        after.staleKept -= before.staleKept;
+        return after;
+    };
+    static_cast<void>(round(true));
+    std::array<std::shared_ptr<void>, GuestBlock::Surfaces> first;
+    for (std::uint32_t record = 0; record < GuestBlock::Surfaces; ++record) first[record] = service.Owner(key(record));
+
+    const auto inlined = round(false);
+    Require(inlined.stale == GuestBlock::Surfaces && inlined.staleKept == GuestBlock::Surfaces, "unwatched surfaces with the same content were not looked up again under the lock: " + std::to_string(inlined.stale) + " stale, " + std::to_string(inlined.staleKept) + " kept");
+    const auto same = round(true);
+    Require(same.unchangedAhead == GuestBlock::Surfaces && same.stale == 0u, "unwatched surfaces with the same content were not settled off the lock: " + std::to_string(same.unchangedAhead) + " unchanged, " + std::to_string(same.stale) + " stale");
+    for (std::uint32_t record = 0; record < GuestBlock::Surfaces; ++record) Require(service.Owner(key(record)) == first[record], "an unchanged surface got another texture");
+
+    rewrite(2u, 0x00ffffffu);
+    const auto changed = round(true);
+    Require(changed.stale == 1u && changed.unchangedAhead == GuestBlock::Surfaces - 1u, "a changed surface and an unchanged one were not told apart: " + std::to_string(changed.stale) + " stale, " + std::to_string(changed.unchangedAhead) + " unchanged");
+    Require(service.Owner(key(2u)) != first[2] && service.Owner(key(5u)) == first[5], "the changed surface kept its texture or the unchanged one lost it");
+
+    gpu.unlock();
+    service.PrepareRevalidation();
+    rewrite(3u, 0x00ffffffu);
+    gpu.lock();
+    static_cast<void>(round(false));
+    const auto raced = round(true);
+    Require(raced.stale == 1u && service.Owner(key(3u)) != first[3], "an unwatched surface written after its comparison kept its old texture at the next one");
+    recorder.Sync();
+    std::cout << "unchanged ahead: " << GuestBlock::Surfaces << " unwatched surfaces settled off the GPU lock, a changed one replaced at once and one written after its comparison at the next\n";
 }
 
 void oneDimensionalArrayTests(const Device& device) {
@@ -1624,6 +1772,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--driver") {
             driverTests(*device);
+            unchangedAheadTests(*device);
             r128Tests(*device);
             return 0;
         }
@@ -1642,6 +1791,8 @@ int main(int argc, char** argv) {
         perUseTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
+        borrowedImageTests(*device);
+        returningTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);
         return 0;

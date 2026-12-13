@@ -6,12 +6,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestWorkMark.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <source_location>
 #include <cstdio>
 #include <exception>
 #ifdef __APPLE__
@@ -25,6 +33,36 @@ namespace {
 
 std::atomic<std::uint64_t> stalledWaits{0};
 std::atomic<std::uint64_t> stalledSlices{0};
+
+struct BatchWaits {
+    struct Site {
+        std::uint64_t count = 0;
+        std::chrono::nanoseconds waited{0};
+    };
+    std::mutex mutex;
+    std::map<std::pair<std::string_view, std::uint32_t>, Site> sites;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+void countWait(const std::source_location& site, std::chrono::nanoseconds waited) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    static BatchWaits waits;
+    std::string text;
+    {
+        std::lock_guard lock(waits.mutex);
+        const std::string_view file(site.file_name());
+        auto& entry = waits.sites[{file.substr(file.find_last_of("/\\") + 1u), site.line()}];
+        ++entry.count;
+        entry.waited += waited;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - waits.lastReport < std::chrono::seconds(10)) return;
+        waits.lastReport = now;
+        for (const auto& [where, counted] : waits.sites) text += " " + std::string(where.first) + ":" + std::to_string(where.second) + " " + std::to_string(counted.count) + "/" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(counted.waited).count()) + "ms";
+        waits.sites.clear();
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[batches] one-off batches waited for (10 s, count/wait by source line):%s\n", text.c_str());
+}
 
 #ifdef __APPLE__
 void ClearPooledTail(void* mapping, std::size_t size, VkDeviceSize mappedBytes, VkMemoryPropertyFlags properties) {
@@ -409,7 +447,7 @@ void NoteGuestWorkOnCommandBuffer(VkCommandBuffer commands) {
     GuestWorkMark::Note(commands);
 }
 
-CommandBatch::CommandBatch(const Context& context) : context(context) {
+CommandBatch::CommandBatch(const Context& context, std::source_location site) : context(context), site(site) {
     // Records into the device's one command pool and submits to its queue: device-lock work only.
     GuestMemory::AssertGpuLockHeld("CommandBatch");
     try {
@@ -501,6 +539,7 @@ void CommandBatch::Wait() {
         return;
     }
     PerformanceTimer timing("Graphics.Wait");
+    const auto started = std::chrono::steady_clock::now();
     const auto waitFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     auto result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     if (result == VK_TIMEOUT) stalledWaits.fetch_add(1, std::memory_order_relaxed);
@@ -510,6 +549,7 @@ void CommandBatch::Wait() {
         result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     }
     timing.Mark("fence_wait");
+    countWait(site, std::chrono::steady_clock::now() - started);
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
     Check(result, "vkWaitForFences graphics");
     ReleaseStandalone();

@@ -198,6 +198,8 @@ struct ShaderPixelInputInfo {
     std::uint8_t mergeSamples = 1;
     bool mergeDepthStencilWrites = false;
     bool mergeDepthStencilTests = false;
+
+    [[nodiscard]] bool KillsUntestedMerge() const { return !merges.empty() && psPixelKillEnable && !psEarlyZ && !mergeDepthStencilTests; }
     std::array<std::uint32_t, 4> sampleOrder{};
 
     bool HasPositionInput() const {
@@ -225,6 +227,10 @@ struct ShaderPixelInputInfo {
 
     [[nodiscard]] bool QuadMasked() const {
         return quadPixelMask != 0xf || QuadSampleMaskPartial();
+    }
+
+    [[nodiscard]] bool RuntimeQuadPixelMask() const {
+        return quadPixelMask != 0xf && !QuadSampleMaskPartial();
     }
 
     [[nodiscard]] bool InputIsDefault(std::uint32_t input) const {

@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_RESOURCES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include <source_location>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -110,7 +111,7 @@ void NoteGuestWorkOnCommandBuffer(VkCommandBuffer commands);
 
 class CommandBatch {
 public:
-    explicit CommandBatch(const Context& context);
+    explicit CommandBatch(const Context& context, std::source_location site = std::source_location::current());
     ~CommandBatch();
     CommandBatch(const CommandBatch&) = delete;
     CommandBatch& operator=(const CommandBatch&) = delete;
@@ -126,6 +127,7 @@ public:
 private:
     void release() noexcept;
     Context context;
+    std::source_location site;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     bool pending = false;

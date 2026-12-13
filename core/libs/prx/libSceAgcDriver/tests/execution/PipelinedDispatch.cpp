@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchPreparer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -118,6 +119,12 @@ std::array<std::uint32_t, 7> FillPacket(std::uint32_t value, const void* destina
     return {0xc0055000u, 2u << 29u, value, 0u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), bytes};
 }
 
+std::vector<std::uint32_t> CopyPacket(const void* source, const void* destination, std::uint32_t bytes) {
+    const auto from = reinterpret_cast<std::uintptr_t>(source);
+    const auto to = reinterpret_cast<std::uintptr_t>(destination);
+    return {0xc0055000u, 0u, static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(from >> 32u), static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(to >> 32u), bytes};
+}
+
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
@@ -173,6 +180,14 @@ std::vector<std::uint32_t> TableDispatch(const void* code, std::uint32_t unusedW
         0xc0031500u, 1u, 1u, 1u, 0x8041u,
     };
     return commands;
+}
+
+std::vector<std::uint32_t> IndirectTableDispatch(const void* code, std::uint32_t unusedWord, const void* arguments) {
+    auto words = TableDispatch(code, unusedWord);
+    words.resize(words.size() - 5u);
+    const auto address = reinterpret_cast<std::uintptr_t>(arguments);
+    words.insert(words.end(), {0xc0021600u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 0x8041u});
+    return words;
 }
 
 std::vector<std::uint32_t> ComputeDispatch(const void* code, const std::array<std::uint32_t, 3>& threads, std::uint32_t resources, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& groups) {
@@ -260,6 +275,43 @@ Handling SubmitBehindHeldCommitter(std::vector<std::uint32_t>& words, const void
     return handling;
 }
 
+void EarlyPreparationStates() {
+    using AgcDriver::PreparedDispatch;
+    using AgcDriver::DriverDetail::EarlyPreparation;
+    int runs = 0;
+    EarlyPreparation withdrawn([&] { ++runs; return std::shared_ptr<PreparedDispatch>{}; });
+    withdrawn.Withdraw();
+    withdrawn.Run();
+    check(runs == 0, "a withdrawn preparation ran");
+    EarlyPreparation taken([&] { ++runs; return std::shared_ptr<PreparedDispatch>{}; });
+    check(taken.Take() == nullptr, "a preparation that never ran returned a result");
+    taken.Run();
+    check(runs == 0, "a preparation ran after its dispatch was recorded without it");
+    EarlyPreparation failing([&]() -> std::shared_ptr<PreparedDispatch> { ++runs; throw std::runtime_error("refused"); });
+    failing.Run();
+    check(runs == 1 && failing.Take() == nullptr, "a preparation that failed returned a result");
+    std::atomic<bool> started{false};
+    std::atomic<bool> finish{false};
+    std::atomic<bool> finished{false};
+    EarlyPreparation running([&] {
+        started.store(true);
+        while (!finish.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        finished.store(true);
+        return std::shared_ptr<PreparedDispatch>{};
+    });
+    std::thread helper([&] { running.Run(); });
+    WaitUntil([&] { return started.load(); }, "a helper to start a preparation");
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        finish.store(true);
+    });
+    running.Withdraw();
+    const bool waited = finished.load();
+    releaser.join();
+    helper.join();
+    check(waited, "withdrawing a running preparation did not wait for it, so its inputs could go while it reads them");
+}
+
 std::atomic<std::uint64_t> stalePromisedSnapshots{0};
 
 void CompareItemSnapshots(std::span<const AgcDriver::Graphics::GuestMemorySnapshot> snapshots) {
@@ -288,6 +340,7 @@ int main() {
         const char* dispatchSwitch = std::getenv("APS5_PIPELINE_DISPATCH");
         const bool pipelinedDispatch = dispatchSwitch != nullptr && dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0';
         const bool dispatchMisses = pipelinedDispatch && std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr;
+        const bool dispatchIndirect = dispatchMisses && std::getenv("APS5_PIPELINE_DISPATCH_INDIRECT") != nullptr;
 
         Shader shader{};
         shader.file_header = 0x34333231;
@@ -439,6 +492,73 @@ int main() {
             check(!overlapHandling.queued && overlapHandling.drains >= 1, "a missed plain dispatch whose table has a queued write did not drain the pipeline: " + Describe(overlapHandling));
         }
 
+        auto* arguments = NewBlock(true);
+        for (std::uint32_t round = 0; round < 4u; ++round) {
+            const auto value = 0x8a8a0001u + round;
+            Settle(TableFills(TargetA, value));
+            Settle(FillPacket(0u, Output, BufferBytes));
+            Settle(FillPacket(0u, arguments, 12u));
+            const auto argumentFill = FillPacket(1u, arguments, 12u);
+            std::vector<std::uint32_t> words(argumentFill.begin(), argumentFill.end());
+            const auto indirect = IndirectTableDispatch(TableCode.data(), round < 2u ? ++missKey : missKey, arguments);
+            words.insert(words.end(), indirect.begin(), indirect.end());
+            const auto handling = SubmitBehindHeldCommitter(words, Output, BufferBytes, "an indirect dispatch whose arguments have a queued write");
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                check(Output[lane] == value + 1u, "indirect round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(value + 1u) + " (the dispatch did not see the group counts the item before it writes)");
+            }
+            std::printf("pipelined dispatch: indirect round %u, arguments under a queued write: %s\n", round, Describe(handling).c_str());
+            if (dispatchIndirect) check(handling.queued && handling.drains == 0, "an indirect dispatch did not queue behind the write of its arguments: " + Describe(handling));
+            else check(!handling.queued && handling.drains >= 1, "an indirect dispatch did not drain the pipeline, and APS5_PIPELINE_DISPATCH_INDIRECT is off: " + Describe(handling));
+        }
+
+        auto* copiedCode = NewBlock();
+        std::memcpy(copiedCode, TableCode.data(), sizeof(TableCode));
+        auto copiedShader = ComputeShader(copiedCode, sizeof(TableCode));
+        AgcDriverRegisterShader_nid_postfix(&copiedShader);
+        for (std::uint32_t round = 0; round < 4u; ++round) {
+            const std::uint32_t groups = round == 2u ? 1u : 0u;
+            const auto value = 0x9a9a0001u + round;
+            const auto before = 0x5a5a0000u + round;
+            Settle(TableFills(TargetA, value));
+            Settle(FillPacket(before, Output, BufferBytes));
+            Settle(FillPacket(groups ^ 1u, arguments, 12u));
+            const auto argumentFill = FillPacket(groups, arguments, 12u);
+            std::vector<std::uint32_t> words(argumentFill.begin(), argumentFill.end());
+            const auto indirect = IndirectTableDispatch(copiedCode, ++missKey, arguments);
+            words.insert(words.end(), indirect.begin(), indirect.end());
+            const auto handling = SubmitBehindHeldCommitter(words, Output, BufferBytes, "an indirect dispatch of a program without work so far");
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            const auto expected = groups != 0u ? value + 1u : before;
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                check(Output[lane] == expected, "idle program round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(expected));
+            }
+            std::printf("pipelined dispatch: idle program round %u, %u groups under a queued write: %s\n", round, groups, Describe(handling).c_str());
+            if (dispatchIndirect) check(handling.queued && handling.drains == 0, "a dispatch of a program without work so far, whose pipeline is ready, waited for its arguments: " + Describe(handling));
+        }
+
+        auto* tableSource = NewBlock();
+        for (std::uint32_t round = 0; round < 4u; ++round) {
+            const auto value = 0xabab0001u + round;
+            auto targets = TableFills(TargetA, value ^ 0xffffffffu);
+            const auto copiedFill = FillPacket(value, TargetB, BufferBytes);
+            targets.insert(targets.end(), copiedFill.begin(), copiedFill.end());
+            Settle(targets);
+            Settle(FillPacket(0u, Output, BufferBytes));
+            const auto copiedTable = BufferDescriptor(TargetB, BufferBytes);
+            std::copy(copiedTable.begin(), copiedTable.end(), tableSource);
+            auto words = CopyPacket(tableSource, Table, sizeof(copiedTable));
+            const auto dispatch = TableDispatch(TableCode.data(), ++missKey);
+            words.insert(words.end(), dispatch.begin(), dispatch.end());
+            const auto handling = SubmitBehindHeldCommitter(words, Output, BufferBytes, "a dispatch whose table is a queued copy");
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                check(Output[lane] == value + 1u, "copied table round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(value + 1u) + " (the table held another descriptor before the copy)");
+            }
+            std::printf("pipelined dispatch: copied table round %u, table under a queued copy: %s\n", round, Describe(handling).c_str());
+            if (dispatchMisses) check(handling.queued && handling.drains == 0, "a dispatch whose table is a queued copy of known bytes drained the pipeline: " + Describe(handling));
+        }
+
         auto* otherTable = NewBlock();
         auto* otherOutput = NewBlock();
         const auto otherDescriptor = BufferDescriptor(TargetB, BufferBytes);
@@ -481,6 +601,42 @@ int main() {
                 check(otherOutput[lane] == (value ^ 0xffffffffu) + 1u, "kept capture round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the second output is " + std::to_string(otherOutput[lane]) + ", expected " + std::to_string((value ^ 0xffffffffu) + 1u));
             }
             std::printf("pipelined dispatch: kept capture round %zu: the first queued missed dispatch kept its captured table while the second captured another\n", round);
+        }
+
+        EarlyPreparationStates();
+        using AgcDriver::DriverDetail::DispatchPreparer;
+        for (std::uint32_t round = 0; dispatchMisses && DispatchPreparer::Threads() != 0 && round < 4u; ++round) {
+            const std::string name = "early preparation round " + std::to_string(round);
+            const auto value = 0xbcbc0001u + round;
+            Settle(TableFills(TargetA, value ^ 0xffffffffu));
+            Settle(FillPacket(0u, Output, BufferBytes));
+            WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before " + name);
+            const auto released = std::make_shared<std::atomic<bool>>(false);
+            struct Release {
+                std::atomic<bool>& flag;
+                ~Release() { flag.store(true, std::memory_order_release); }
+            } release{*released};
+            DrawPipeline::Queue0().Enqueue([released] {
+                while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }, {});
+            const auto fill = FillPacket(value, TargetA, BufferBytes);
+            std::vector<std::uint32_t> words(fill.begin(), fill.end());
+            const auto dispatch = TableDispatch(TableCode.data(), ++missKey);
+            words.insert(words.end(), dispatch.begin(), dispatch.end());
+            const auto before = DispatchPreparer::Totals();
+            Submit(words);
+            WaitUntil([&] { return DispatchPreparer::Totals().ran > before.ran; }, "a helper to prepare the queued dispatch in " + name);
+            if (round % 2u == 1u) static_cast<void>(NewBlock());
+            check(Output[0] == 0u, name + ": the dispatch ran while the committer was held");
+            released->store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+            const auto after = DispatchPreparer::Totals();
+            check(after.ready == before.ready + 1 && after.failed == before.failed, name + ": the committer did not use the early preparation (" + std::to_string(after.ready - before.ready) + " ready, " + std::to_string(after.notStarted - before.notStarted) + " not started, " + std::to_string(after.failed - before.failed) + " failed)");
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                check(Output[lane] == value + 1u, name + ": lane " + std::to_string(lane) + " of the output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(value + 1u) + ", so the dispatch read its input as it was before the queued write");
+            }
+            std::printf("pipelined dispatch: early preparation round %u used\n", round);
         }
 
         Shader htileShader = ComputeShader(HtileMaskCode.data(), sizeof(HtileMaskCode));

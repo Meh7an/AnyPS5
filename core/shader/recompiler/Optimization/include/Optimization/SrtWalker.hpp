@@ -117,6 +117,8 @@ struct SrtRuntime {
     SrtImageViewNormalizer normalizeImageView = nullptr;
     SrtImageViewGeneration imageViewGeneration = nullptr;
     SrtSnapshotCurrent snapshotCurrent = nullptr;
+    bool heapTableShapes = false;
+    SrtMemoryProbe readableUnread = nullptr;
 };
 
 struct SrtForceSyncScope {

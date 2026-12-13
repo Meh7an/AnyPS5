@@ -489,7 +489,7 @@ std::array<std::byte, 16> clearTexel(const ColorTarget& color, DccKeys keys) {
         Require(elementBytes <= sizeof(color.clearWords), "the DCC register clear of a texel over 64 bits is not modeled");
         std::memcpy(texel.data(), color.clearWords.data(), elementBytes);
     } else {
-        Require(FillDccClear(color.format, keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
+        Require(FillDccClear(DccClearFormat(color), keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
     }
     return texel;
 }
@@ -2011,13 +2011,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    if (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
+    if (state.pixelKill && !state.pixelEarlyZ && DepthStencilTests(state) && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        Require(recorder == nullptr || !recorder->CountsDraw(state.countsSamples), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
     }
     if (SampleMaskAfterEarlyTests(context, state, shaders)) {
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
+        Require(recorder == nullptr || !recorder->CountsDraw(state.countsSamples) || state.countsWholeTiles, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     }
     timer.phase(PhaseValidate);
     timing.Mark("validate");
@@ -2639,7 +2639,7 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
 bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
     bool emitted = false;
-    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands, state.countsSamples);
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
@@ -3603,6 +3603,11 @@ bool RecordDraws() {
     return recordDraws;
 }
 
+bool DrawTransitions() {
+    static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+    return drawTransitions;
+}
+
 }
 
 std::optional<std::string> KnownValidationFailure(const Context& context, std::span<const CompiledShader> shaders, const State& state) {
@@ -4499,7 +4504,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     if (keys == DccKeys::ClearRegister) {
                         const auto texel = clearTexel(color, keys);
                         for (std::size_t offset = 0; offset + color.elementBytes <= pixels.size(); offset += color.elementBytes) std::memcpy(pixels.data() + offset, texel.data(), color.elementBytes);
-                    } else if (!FillDccClear(color.format, keys, color.dccAlphaOnMsb, pixels)) {
+                    } else if (!FillDccClear(DccClearFormat(color), keys, color.dccAlphaOnMsb, pixels)) {
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
@@ -4758,8 +4763,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     // A recorded draw renders into its resident targets in the general layout (recordDraw). Debug
     // aid: APS5_DRAW_TRANSITIONS=1 keeps the per-draw upload and download barriers, the layout
     // transitions of every target and one pass per draw, as before.
-    static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
-    const bool lean = prepared.lean = recorded && !drawTransitions;
+    const bool lean = prepared.lean = recorded && !DrawTransitions();
     const bool multisampled = prepared.multisampled = std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.multisampled; });
     Require(lean || !multisampled, "multisampled draws are only rendered as recorded draws");
     for (const auto& binding : targets) {
@@ -5351,6 +5355,20 @@ std::vector<std::uint32_t> DrawResourceContentKey(const Context& context, const 
     static const bool trimKey = std::getenv("APS5_NO_DRAW_KEY_TRIM") == nullptr;
     const auto indexBytes = static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize;
     return DrawResourceKey(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, indexBytes, !trimKey);
+}
+
+bool PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    if (shaders.empty() || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr || !shader.program->stencilReferences.empty(); })) return false;
+    bool memoized = false;
+    bool hit = false;
+    const auto masked = maskedState(state, CachedFragmentOutputs(context, shaders, state, memoized, hit));
+    const auto& attributes = shaders.front().program->vertexAttributes;
+    const auto vertexInput = attributes.empty() ? VertexInputLayout{} : BuildVertexInputLayout(context, attributes);
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const bool lean = context.recorder != nullptr && RecordDraws() && !DrawTransitions();
+    bool created = false;
+    static_cast<void>(CachedPipeline(context, masked.has_value() ? *masked : state, vertexInput, layouts.View(), shaders, lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created));
+    return created;
 }
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey) {

@@ -1,9 +1,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Precompile/include/RecordCodec.hpp"
+#include "BindlessImageAbi.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -151,7 +153,7 @@ std::array<std::uint64_t, 2> PipelineLibraryShaderPartDigests(const Context& con
 VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, std::shared_ptr<OptimizedPipeline>* optimized, bool partsOnly, std::span<VkShaderModule> modules) {
     Require(info.renderPass == VK_NULL_HANDLE && info.pDynamicState != nullptr, "pipeline library parts need dynamic rendering and the library dynamic states");
     const bool split = (layout.flags & VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT) != 0;
-    Require(!split || (layout.setLayoutCount == 2u && layout.pSetLayouts != nullptr && ((keys.preRasterizationSets | keys.fragmentSets) & ~3u) == 0u), "split pipeline library layout requires two descriptor set slots and a valid mask");
+    Require(!split || ((layout.setLayoutCount == 2u || layout.setLayoutCount == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u) && layout.pSetLayouts != nullptr && ((keys.preRasterizationSets | keys.fragmentSets) & ~3u) == 0u), "split pipeline library layout requires two descriptor set slots and a valid mask");
     auto& store = Libraries();
     std::unique_lock lock(store.mutex);
     ++store.activeBuilds[context.device];
@@ -174,10 +176,11 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         auto found = device.layouts.find(key);
         if (found != device.layouts.end()) return found->second;
         auto info = layout;
-        std::array<VkDescriptorSetLayout, 2> sets{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::vector<VkDescriptorSetLayout> sets;
         if (mask.has_value()) {
-            for (std::uint32_t set = 0; set < sets.size(); ++set) {
-                if ((*mask & (1u << set)) != 0u) sets[set] = layout.pSetLayouts[set];
+            sets.assign(layout.pSetLayouts, layout.pSetLayouts + layout.setLayoutCount);
+            for (std::uint32_t set = 0; set < 2u; ++set) {
+                if ((*mask & (1u << set)) == 0u) sets[set] = VK_NULL_HANDLE;
             }
             info.pSetLayouts = sets.data();
         }
@@ -223,6 +226,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         library.flags = flags[part];
         VkGraphicsPipelineCreateInfo create{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &library};
         create.flags = optimize ? VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        if (CachedPipelinesOnly::Active()) create.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
         create.pDynamicState = info.pDynamicState;
         if (flags[part] != VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) {
             if (!nonRasterDynamic) {
@@ -274,7 +278,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
             created = context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         }
         lock.lock();
-        Check(created, "vkCreateGraphicsPipelines library");
+        CheckPipelineCreated(created, "vkCreateGraphicsPipelines library");
         if (const auto raced = cache.find(key); raced != cache.end()) {
             device.destroyPipeline(context.device, handle, nullptr);
             libraries.push_back(raced->second);

@@ -85,12 +85,23 @@ void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
+struct SampledCompareRequest {
+    std::span<const std::uint32_t> words;
+    const GuestTextureResource* resource = nullptr;
+    std::uint64_t bytes = 0;
+    bool depthCompare = false;
+};
+std::vector<std::shared_ptr<Texture>> UnchangedSampledTextures(const Context& context, std::span<const SampledCompareRequest> requests);
+bool SampledRangePending(std::uint64_t address, std::size_t bytes);
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second);
 bool AnyPendingCpuWrites(const Context& context);
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes);
+enum class AddressStores { None, OutsideGuestMemory, GuestMemory };
+AddressStores SpirvAddressStores(std::span<const std::uint32_t> words);
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+bool ProgramStoresThroughAddresses(const ShaderRecompiler::RecompileResult& program);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
@@ -356,17 +367,21 @@ struct PresyncSurface {
     bool dccKeys;
 };
 
+using AddressRangeList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
 class ShaderResources {
 public:
     ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes);
     ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots = {}, bool deviceStaging = false);
     ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots = {});
+    enum class DeferredBuild : std::uint8_t { Unlocked, Locked, Early };
     // Two-stage build for dispatches (see build): with `deferred` the constructor runs stage A only,
     // which needs no device lock, and Complete() runs stage B under GuestMemory::GpuMutex; until
     // then no other member may be used. `compute` and `snapshots` must outlive Complete(). An
     // address-based shader (BDA tables) builds entirely in Complete(): its lease acquisition
     // reconciles imports and refreshes mirrors, which needs the lock.
-    ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
+    ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, DeferredBuild mode = DeferredBuild::Unlocked);
+    bool ResumeAddresses();
     void Complete();
     bool Completed() const { return completed; }
     ~ShaderResources();
@@ -442,7 +457,8 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr);
+    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, std::shared_ptr<const AddressRangeList> storeTargets = nullptr);
+    bool StoresThroughAddresses() const { return usesBda && !bdaReadOnly; }
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -876,6 +892,8 @@ private:
     std::vector<BdaResources::SrtGuardFaults> srtGuardFaults;
     bool usesBda = false;
     bool bdaReadOnly = true;
+    bool storesUnbounded = false;
+    std::vector<std::shared_ptr<const AddressRangeList>> verifiedTargets;
     bool spaceReuse = false;
     bool faultReportOnly = true;
     std::vector<std::uint64_t> multisampleSources;

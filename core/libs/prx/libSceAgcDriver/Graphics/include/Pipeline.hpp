@@ -147,7 +147,28 @@ private:
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 // `created` reports whether this call built the pipeline (false: served from the store or private).
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, bool* created = nullptr, std::uint64_t* storeHash = nullptr);
+class PipelineCompileRequired final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class CachedPipelinesOnly {
+public:
+    CachedPipelinesOnly();
+    ~CachedPipelinesOnly();
+    CachedPipelinesOnly(const CachedPipelinesOnly&) = delete;
+    CachedPipelinesOnly& operator=(const CachedPipelinesOnly&) = delete;
+    static bool Active();
+
+private:
+    bool previous;
+};
+
+std::size_t CollectedPipelineWords();
+void CheckPipelineCreated(VkResult result, const char* operation);
 bool DefersPipelineBuild(std::span<const CompiledShader> shaders);
+bool BuildsWholePipelineAhead(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+bool PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash);
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected);
 // Cumulative pipeline store outcomes since start-up (the [pipecache] line reports 10 s windows).

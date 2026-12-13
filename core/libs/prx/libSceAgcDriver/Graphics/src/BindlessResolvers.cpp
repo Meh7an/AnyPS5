@@ -180,6 +180,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.value = DeviceImageValue{0u, state->mode, 0u, 0u};
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
+    resolution.pinned = texture->AllocationBytes();
     resolution.generation = prepared.generation;
     resolution.depthSurfaces = depthSurfaces;
     resolution.depthBacked = depthBacked;
@@ -216,6 +217,26 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
+}
+
+void DriverBindlessResolver::CompareAhead(std::span<BindlessPrepared> prepared) {
+    std::vector<SampledCompareRequest> requests;
+    std::vector<std::size_t> items;
+    requests.reserve(prepared.size());
+    items.reserve(prepared.size());
+    for (std::size_t index = 0; index < prepared.size(); ++index) {
+        const auto state = std::static_pointer_cast<Prepared>(prepared[index].state);
+        if (state == nullptr || prepared[index].settled.has_value()) continue;
+        requests.push_back({state->words, &state->resource, prepared[index].bytes, state->depthCompare});
+        items.push_back(index);
+    }
+    if (requests.empty()) return;
+    const auto unchanged = UnchangedSampledTextures(context, requests);
+    for (std::size_t index = 0; index < items.size(); ++index) prepared[items[index]].unchangedOwner = unchanged[index];
+}
+
+bool DriverBindlessResolver::RangePending(const BindlessPrepared& prepared) {
+    return SampledRangePending(prepared.address, static_cast<std::size_t>(prepared.bytes));
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -32,6 +33,7 @@ using AgcDriver::DriverDetail::DrawPipeline;
 constexpr std::byte Kept{0x40};
 constexpr std::uint32_t BaseVertexLocation = 0x8c;
 constexpr std::uint32_t Clipped = 0x40000000u;
+constexpr std::uint32_t NoLocation = 0x280u;
 
 alignas(256) constexpr std::array<std::uint32_t, 20> VertexCode{
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
@@ -44,6 +46,8 @@ alignas(256) std::array<std::byte, 1024> SecondMemory{};
 alignas(256) std::array<std::byte, 1024> WrittenMemory{};
 alignas(256) std::array<std::uint32_t, 4> Records{3, 1, 0, 0};
 alignas(256) std::array<std::uint32_t, 4> LateRecords{0, 1, 0, 0};
+alignas(256) std::array<std::byte, 1024> EmptyMemory{};
+alignas(256) std::array<std::uint32_t, 4> EmptyRecords{0, 1, 0, 0};
 
 struct Header {
     Shader shader{};
@@ -115,8 +119,8 @@ void AppendRecords(std::vector<std::uint32_t>& commands, const void* records) {
     Append(commands, 0x11, {1, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)});
 }
 
-void AppendIndirect(std::vector<std::uint32_t>& commands) {
-    Append(commands, 0x24, {0, BaseVertexLocation, 0, 2});
+void AppendIndirect(std::vector<std::uint32_t>& commands, std::uint32_t baseVertexLocation = BaseVertexLocation) {
+    Append(commands, 0x24, {0, baseVertexLocation, baseVertexLocation == NoLocation ? NoLocation : 0u, 2});
 }
 
 void AppendLabel(std::vector<std::uint32_t>& commands, std::uint32_t* target, std::uint32_t value) {
@@ -196,6 +200,29 @@ void DrawDirectReference() {
     Require(direct != 0 && direct != DirectMemory.size(), "the direct draw covered " + std::to_string(direct) + " of " + std::to_string(DirectMemory.size()) + " bytes, expected an edge through the target");
 }
 
+void EmptyIndirectDrawBuildsNothingAhead(bool libraries) {
+    const auto queuedBy = [](std::uint32_t vertices, std::uint32_t instances) {
+        EmptyRecords = {vertices, instances, 0, 0};
+        EmptyMemory.fill(Kept);
+        std::vector<std::uint32_t> commands;
+        AppendState(commands);
+        AppendRecords(commands, EmptyRecords.data());
+        AppendTarget(commands, EmptyMemory, 0);
+        AppendIndirect(commands, NoLocation);
+        const auto before = AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts().queued;
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the empty indirect draw submission failed");
+        Finish();
+        Flush(EmptyMemory);
+        return AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts().queued - before;
+    };
+    Require(queuedBy(0, 1) == 0 && Covered(EmptyMemory) == 0, "an indirect draw without vertices queued a build ahead or drew");
+    Require(queuedBy(3, 0) == 0 && Covered(EmptyMemory) == 0, "an indirect draw without instances queued a build ahead or drew");
+    const auto queued = queuedBy(3, 1);
+    Require(queued == (libraries ? 1u : 0u), "the first indirect draw with vertices queued " + std::to_string(queued) + " builds ahead");
+    Require(Covered(EmptyMemory) != 0, "the indirect draw with vertices after two empty ones drew nothing");
+}
+
 void IndirectDrawsQueueBehindTheCommitter() {
     FirstMemory.fill(Kept);
     SecondMemory.fill(Kept);
@@ -244,6 +271,29 @@ void IndirectDrawWaitsForItsQueuedRecordWrite() {
     SameAsDirect(WrittenMemory, "the indirect draw whose record a queued label wrote");
 }
 
+void IndirectDrawQueuesBehindItsRecordWrite() {
+    WrittenMemory.fill(Kept);
+    LateRecords = {0, 1, 0, 0};
+    std::vector<std::uint32_t> commands;
+    AppendState(commands);
+    AppendLabel(commands, &LateRecords[0], 3);
+    AppendRecords(commands, LateRecords.data());
+    AppendTarget(commands, WrittenMemory, 0);
+    AppendIndirect(commands, NoLocation);
+    Blocker blocker;
+    const auto drainsBefore = DrawPipeline::DrainRequestsByReason(DrawPipeline::DrainReason::Indirect);
+    const auto queued = SubmitBehind(blocker, commands, 3);
+    const auto drains = DrawPipeline::DrainRequestsByReason(DrawPipeline::DrainReason::Indirect) - drainsBefore;
+    blocker.Release();
+    Finish();
+    blocker.Join();
+    Flush(WrittenMemory);
+    Require(drains == 0, "an indirect draw the GPU reads the record of drained the pipeline for the queued write of that record");
+    Require(queued >= 3, "the indirect draw did not queue behind the write of its record (" + std::to_string(queued) + " items outstanding, expected the label, the draw and the submission's completion)");
+    Require(LateRecords[0] == 3, "the queued label did not store the vertex count of the record behind it");
+    SameAsDirect(WrittenMemory, "the indirect draw queued behind the write of its record");
+}
+
 }
 
 int main() {
@@ -253,13 +303,17 @@ int main() {
     setenv("APS5_PIPELINED_DRAWS", "1", 1);
 #endif
     try {
+        bool libraries = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            libraries = device->GraphicsPipelineLibraries();
         }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+        EmptyIndirectDrawBuildsNothingAhead(libraries);
         DrawDirectReference();
+        IndirectDrawQueuesBehindItsRecordWrite();
         IndirectDrawsQueueBehindTheCommitter();
         IndirectDrawWaitsForItsQueuedRecordWrite();
         AgcDriverShutdown_nid_postfix();

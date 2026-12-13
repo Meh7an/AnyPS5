@@ -3969,6 +3969,31 @@ namespace {
 std::atomic<std::uint64_t> gpuHoldSerial{0};
 }
 
+namespace {
+
+struct GivesWayTag;
+
+constexpr std::chrono::microseconds GiveWayWindow{200};
+
+std::atomic<bool> gpuWaitersFirst{false};
+
+}
+
+void GiveWayOnThisThread() {
+    HostThreadSlot<bool, GivesWayTag>::Set(true);
+}
+
+void SetGpuWaitersFirst(bool first) {
+    static const bool enabled = std::getenv("APS5_NO_LOCK_GIVE_WAY") == nullptr;
+    if (enabled) gpuWaitersFirst.store(first, std::memory_order_relaxed);
+}
+
+void GpuMutexType::giveWay() {
+    if (!gpuWaitersFirst.load(std::memory_order_relaxed) || Waiters() == 0 || HeldByThisThread() || !HostThreadSlot<bool, GivesWayTag>::Get()) return;
+    const auto hold = gpuHoldSerial.load(std::memory_order_relaxed);
+    SpinUntil(GiveWayWindow, [&] { return Waiters() == 0 || gpuHoldSerial.load(std::memory_order_relaxed) != hold || !gpuWaitersFirst.load(std::memory_order_relaxed); });
+}
+
 void GpuMutexType::enter() {
     if (HeldByThisThread() || mutex.try_lock()) return;
     block();
@@ -4056,6 +4081,7 @@ void AssertGpuLockHeld(const char* where) {
 }
 
 void GpuMutexType::lock() {
+    giveWay();
     if (!GpuLockProfiled()) {
         auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
         if (trace == nullptr) {

@@ -149,7 +149,7 @@ PipelineCache::~PipelineCache() {
         }
         wake.notify_all();
         saver.join();
-        save(true, true);
+        save(true, SaveMode::Wait);
     }
     context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
 }
@@ -257,11 +257,11 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+void PipelineCache::save(bool final, SaveMode mode) try {
     if (path.empty()) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
-        if (waitForPipelines) return;
+        if (mode != SaveMode::UnlessBusy) return;
         {
             std::lock_guard guard(mutex);
             skippedSave.store(true, std::memory_order_release);
@@ -270,11 +270,16 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     };
     std::lock_guard pathLock(pathMutex(path));
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
-    const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
+    const auto snapshot = [&]() -> std::optional<PipelineCacheSynchronization::SnapshotLock> {
+        if (mode == SaveMode::BesideBuilds) return PipelineCacheSynchronization::SnapshotLock{};
+        auto lock = mode == SaveMode::Wait ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot();
+        if (!lock.owns_lock()) return std::nullopt;
+        return lock;
+    };
     std::size_t liveBytes = 0;
     {
-        auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
+        const auto synchronizationLock = snapshot();
+        if (!synchronizationLock.has_value()) {
             skipped();
             return;
         }
@@ -324,8 +329,8 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     }
     std::vector<std::byte>().swap(disk.contents);
     if (merged != VK_NULL_HANDLE) {
-        auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
+        const auto synchronizationLock = snapshot();
+        if (!synchronizationLock.has_value()) {
             skipped();
             return;
         }
@@ -343,8 +348,8 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::unique_ptr<MappedCacheFile> mapped;
 #endif
     {
-        auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
-        if (source == cache && !synchronizationLock.owns_lock()) {
+        const auto synchronizationLock = source == cache ? snapshot() : std::optional<PipelineCacheSynchronization::SnapshotLock>(PipelineCacheSynchronization::SnapshotLock{});
+        if (!synchronizationLock.has_value()) {
             skipped();
             return;
         }
@@ -455,11 +460,11 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
 }
 
 void PipelineCache::SaveNow() {
-    save(false, true);
+    save(false, SaveMode::Wait);
 }
 
 void PipelineCache::SaveUnlessBusy() {
-    save(false, false);
+    save(false, SaveMode::UnlessBusy);
 }
 
 std::chrono::seconds PipelineCache::SaveInterval() {
@@ -469,9 +474,18 @@ std::chrono::seconds PipelineCache::SaveInterval() {
     return std::chrono::seconds(std::min(value, longestSeconds));
 }
 
+std::chrono::seconds PipelineCache::BusySaveLimit() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_BUSY_SAVE_S";
+    constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
+    const auto value = setting(name, std::getenv(name), 0u, 4u).value_or(BusySaveLimitSeconds);
+    return std::chrono::seconds(std::min(value, longestSeconds));
+}
+
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
     const auto interval = SaveInterval();
+    const auto busyLimit = BusySaveLimit();
+    std::optional<std::chrono::steady_clock::time_point> busySince;
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
@@ -483,8 +497,13 @@ void PipelineCache::run() {
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (!skippedSave.load(std::memory_order_acquire)) busySince.reset();
+        else if (!busySince.has_value()) busySince = now;
+        const bool overdue = busySince.has_value() && now - *busySince >= busyLimit;
+        if (overdue) busySince.reset();
         lock.unlock();
-        save(false, false);
+        save(false, overdue ? SaveMode::BesideBuilds : SaveMode::UnlessBusy);
         lock.lock();
     }
 }

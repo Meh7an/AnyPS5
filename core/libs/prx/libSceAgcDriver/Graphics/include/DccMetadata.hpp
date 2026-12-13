@@ -6,12 +6,16 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 
 namespace AgcDriver::Graphics {
+
+class Recorder;
 
 struct Context;
 
@@ -90,6 +94,16 @@ DccKeyProof PendingKeyProof(const GuestTextureResource& resource, std::uint64_t 
 bool PendingKeyProofHolds(const GuestTextureResource& resource, std::uint64_t guestBytes, const DccKeyProof& proof);
 bool KeyFastPath();
 bool SingleKeysReadable(const GuestTextureResource& resource);
+struct SingleElementWrite {
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t elementBytes = 0;
+    std::array<std::byte, 16> element{};
+};
+std::optional<SingleElementWrite> MatchSingleElementWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
+void NoteSingleElementWrite(VkDevice device, const SingleElementWrite& write);
+std::optional<std::array<std::uint32_t, 4>> PendingSingleElement(const Recorder& recorder, const GuestTextureResource& resource, std::uint64_t guestBytes);
 bool ReadSingleElement(const GuestTextureResource& resource, std::span<std::byte> element);
 struct DccSingleProof {
     std::uint64_t address = 0;
@@ -127,6 +141,7 @@ struct DccKeyWaitCounts {
     std::uint64_t known;
     std::uint64_t fillsUncompressed;
     std::uint64_t synced;
+    std::uint64_t depthHtile;
 };
 DccKeyWaitCounts KeyWaitCounts();
 

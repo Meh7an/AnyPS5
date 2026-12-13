@@ -116,6 +116,7 @@ struct GuestTextureResource {
     bool gcnLinearGeneral = false;
     std::uint32_t linearPitch = 0;
     std::uint64_t fmaskCmaskAddress = 0;
+    bool packedNibbles = false;
 };
 
 constexpr bool IsGcnMicroTiled(TextureTileMode mode) {

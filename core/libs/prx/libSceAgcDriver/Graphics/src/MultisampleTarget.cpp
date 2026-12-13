@@ -1969,7 +1969,7 @@ VkClearColorValue MultisampledDccClear(const ColorTarget& target, std::span<cons
         default: throw std::runtime_error("initial multisampled DCC contents are not a supported uniform fast clear");
     }
     std::array<std::byte, 16> texels{};
-    Require(FillDccClear(target.format, keys, target.dccAlphaOnMsb, texels), "multisampled DCC clear format is not implemented");
+    Require(FillDccClear(DccClearFormat(target), keys, target.dccAlphaOnMsb, texels), "multisampled DCC clear format is not implemented");
     std::array<std::uint32_t, 4> pattern{};
     std::memcpy(pattern.data(), texels.data(), texels.size());
     VkClearColorValue clear{};

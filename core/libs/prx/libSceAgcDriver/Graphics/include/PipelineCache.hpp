@@ -21,6 +21,7 @@ class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
     static constexpr int SkippedSaveRetryMilliseconds = 100;
+    static constexpr std::uint64_t BusySaveLimitSeconds = 60;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
     PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
@@ -60,8 +61,10 @@ private:
     File readFile() const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    enum class SaveMode { UnlessBusy, Wait, BesideBuilds };
+    void save(bool final, SaveMode mode);
     static std::chrono::seconds SaveInterval();
+    static std::chrono::seconds BusySaveLimit();
     void run();
 
     Context context;

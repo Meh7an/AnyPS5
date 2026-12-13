@@ -1,1 +1,7 @@
 target_link_libraries(agc_driver_rect_list_corner_tests PRIVATE shader_recompiler_agc_driver)
+if(TEST agc_driver_rect_list_corner)
+    add_test(NAME agc_driver_rect_list_corner_pipelines_ahead COMMAND agc_driver_rect_list_corner_tests)
+    set_tests_properties(agc_driver_rect_list_corner_pipelines_ahead PROPERTIES ENVIRONMENT "APS5_SYNC_DRAWS=1" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_rect_list_corner_pipelines_not_ahead COMMAND agc_driver_rect_list_corner_tests)
+    set_tests_properties(agc_driver_rect_list_corner_pipelines_not_ahead PROPERTIES ENVIRONMENT "APS5_SYNC_DRAWS=1;APS5_NO_PIPELINES_AHEAD=1" SKIP_RETURN_CODE 77)
+endif()

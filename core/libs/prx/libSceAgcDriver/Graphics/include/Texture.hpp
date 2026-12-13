@@ -670,6 +670,7 @@ public:
     static void SetRefreshUnchangedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     inline static std::atomic<std::uint64_t> epochRefreshes{0};
     static std::uint64_t SinglePassMoves();
+    static std::uint64_t RecordedCpuUploads();
     static std::uint64_t SlabRetiles();
     static std::uint64_t PaddingSeedCopies();
     static std::uint64_t LinearImportRetiles();

@@ -1214,8 +1214,8 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if (swap > 1 || number != unorm) return fail();
             return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
         case 19:
-            if (swap != 2 || number != unorm) return fail();
-            return {VK_FORMAT_R16_UINT, 2, 0x1bu, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
+            if (number != unorm) return fail();
+            return {VK_FORMAT_R16_UINT, 2, static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u), ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
         default:
             return fail();
     }
@@ -2030,11 +2030,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         APS5_LOG_OUT_DEBUG("Render extent from screen=%ux%u", result.renderExtent.width, result.renderExtent.height);
     }
     if (const auto& split = queue.splitRenderExtent) {
-        Require((result.hasColorTarget || result.depth) && (*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height, "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
+        Require((!result.hasColorTarget && !result.depth) || ((*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height), "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
         result.renderExtent = {(*split)[0], (*split)[1]};
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
+    if (const auto countControl = find(cx, 0x001); countControl != cx.end()) {
+        result.countsSamples = (countControl->second & 1u) == 0u && (countControl->second & 0xf00u) != 0u;
+        result.countsWholeTiles = (countControl->second & 2u) == 0u;
+    }
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;
     result.viewportExports = read(cx, 0x207) & ViewportIndexExport;
     if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u)) != 0) {
@@ -2213,8 +2217,12 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 color.mergeBlend = PackedBlendControl(blend);
                 state.blendEnable = VK_FALSE;
             }
-            Require(!state.blendEnable, "blending into " + packed + " color target is unsupported");
             const bool nibbles = color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4;
+            if (nibbles && state.blendEnable) {
+                color.mergeBlend = PackedExtremeBlendControl(blend);
+                state.blendEnable = VK_FALSE;
+            }
+            Require(!state.blendEnable, "blending into " + packed + " color target is unsupported");
             const std::uint32_t packedMask = nibbles ? 0xfu : 7u;
             Require(nibbles || floating || (exportedMask & packedMask) == packedMask, "partial writes of " + packed + " color target are unsupported");
             if ((exportedMask & packedMask) != packedMask || color.mergeBlend != 0u) {
@@ -2261,7 +2269,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             Require(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None, "blending unclamped normalized color into a multisampled or packed color target is not implemented" + where);
             Require(!reversed && mapping != 0xecu, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where);
             Require(!(secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor)), "dual-source blending of unclamped normalized color is not implemented" + where);
-            Require(std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.partialWriteMask != UnclampedBlendMask; }), "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where);
+            Require(std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && !UnclampedBlend(other); }), "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where);
             Require(!SignedNormalizedFormat(color.format) || (state.colorWriteMask & NormalizedChannelMask(color.format)) == NormalizedChannelMask(color.format), "blending unclamped signed normalized color with a write mask that skips a component is not implemented, since the shader rewrites the skipped component through a float and the code -128 would become -127" + where);
             color.partialWriteMask = UnclampedBlendMask;
         }
@@ -2320,6 +2328,16 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
     return mask;
 }
 
+std::uint32_t PackedExtremeBlendControl(std::uint32_t blendControl) {
+    constexpr std::uint32_t minimum = 2u, maximum = 3u, separateAlpha = 1u << 29u;
+    const auto combine = (blendControl >> 5u) & 7u;
+    const auto alphaCombine = (blendControl & separateAlpha) != 0u ? (blendControl >> 21u) & 7u : combine;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), " (CB_BLEND_CONTROL 0x%08x)", blendControl);
+    Require((combine == minimum || combine == maximum) && alphaCombine == combine, std::string("blending into a 4_4_4_4 unorm color target with another function than one MIN or MAX of all channels is not implemented") + detail);
+    return 0x40000000u | (combine << 5u);
+}
+
 std::uint32_t PackedBlendControl(std::uint32_t blendControl) {
     const auto source = blendControl & 0x1fu;
     const auto combine = (blendControl >> 5u) & 7u;
@@ -2374,19 +2392,36 @@ bool DepthStencilWrites(const State& state) {
     return state.depthWrite || stencilWrites(state);
 }
 
-std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
-    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityFragmentShaderPixelInterlockEXT)) == capabilities.end() || std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == capabilities.end()) return 0;
-    if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return 0;
-    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || stencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
-    if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable || pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return 0;
+LateTestMergeSplit SplitLateTestMerge(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
+    const auto supported = [&](spv::Capability capability) { return std::ranges::find(capabilities, static_cast<std::uint32_t>(capability)) != capabilities.end(); };
+    const auto* recorder = Recorder::Active();
+    if (!state.pixelKill || state.pixelEarlyZ) return {0u, "it does not kill pixels under late tests"};
+    if (!supported(spv::CapabilityFragmentShaderPixelInterlockEXT) || !supported(spv::CapabilityStorageImageReadWithoutFormat)) return {0u, "the device lacks pixel interlock or format-less storage reads"};
+    if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return {0u, "it clears depth"};
+    if (!DepthStencilTests(state)) return {0u, "it tests no depth or stencil"};
+    if (state.alphaToCoverage) return {0u, "it uses alpha to coverage"};
+    if (recorder != nullptr && recorder->CountsDraw(false)) return {0u, "one occlusion query spans the batch"};
+    if (DepthStencilWrites(state)) {
+        if (!state.depthWrite || stencilWrites(state)) return {0u, "it writes stencil"};
+        if (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) return {0u, "it writes depth under a compare that fails at equal depth"};
+        if (state.depthBoundsTest) return {0u, "it writes depth under a depth-bounds test"};
+    } else if (recorder == nullptr || !recorder->CountsDraw(state.countsSamples)) {
+        return {0u, "it writes no depth and counts no samples"};
+    }
+    if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable) return {0u, "its shader exports depth, stencil or a sample mask"};
+    if (pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return {0u, "it runs with a quad mask"};
     std::uint32_t targets = 0;
     for (const auto& color : state.colors) {
         if (color.partialWriteMask == 0) continue;
-        if (targets != 0 || color.samples != 1u || color.slot >= 8u) return 0;
+        if (targets != 0) return {0u, "it merges into two targets"};
+        if (color.samples != 1u || color.slot >= 8u) return {0u, "its merged target is multisampled"};
         targets = 0xfu << (color.slot * 4u);
     }
-    const auto* recorder = Recorder::Active();
-    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
+    return {targets, targets != 0 ? nullptr : "it merges into no target"};
+}
+
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
+    return SplitLateTestMerge(context, state, pixel, capabilities).targets;
 }
 
 bool DepthStencilTests(const State& state) {
@@ -2413,7 +2448,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         merge.descriptor = EncodeTextureResource(TargetMergeSurface(color));
         merge.depthStencilWrites = DepthStencilWrites(state);
         merge.depthStencilTests = DepthStencilTests(state);
-        if (color.partialWriteMask != UnclampedBlendMask) continue;
+        if (!UnclampedBlend(color)) continue;
         const auto& attachment = state.blends.at(color.exportIndex);
         auto& blend = merge.blend;
         blend.enabled = true;
@@ -2514,6 +2549,14 @@ std::uint32_t GuestFormatFor(VkFormat format, std::uint32_t elementBytes) {
 
 }
 
+bool UnclampedBlend(const ColorTarget& color) {
+    return color.partialWriteMask == UnclampedBlendMask && color.packing == ShaderRecompiler::ColorExportPacking::None;
+}
+
+VkFormat DccClearFormat(const ColorTarget& color) {
+    return color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? VK_FORMAT_B4G4R4A4_UNORM_PACK16 : color.format;
+}
+
 GuestTextureResource SurfaceForTarget(const ColorTarget& color) {
     static const bool residentLinear = std::getenv("APS5_NO_RESIDENT_LINEAR") == nullptr;
     Require((residentLinear && color.tileMode == ColorTileMode::Linear) || !ColorTileModeIsLinear(color.tileMode), "linear color targets are not resident");
@@ -2531,6 +2574,7 @@ GuestTextureResource SurfaceForTarget(const ColorTarget& color) {
     surface.tileMode = ColorTextureTileMode(color.tileMode);
     surface.dimension = color.volume || color.depth > 1 ? TextureDimension::k3D : TextureDimension::k2D;
     surface.format = GuestFormatFor(color.format, color.elementBytes);
+    surface.packedNibbles = color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4;
     surface.dstSelX = 4;
     surface.dstSelY = 5;
     surface.dstSelZ = 6;
@@ -2754,7 +2798,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;
     color.packing = decoded.packing;
-    if (WordPacked(color.packing) && (info & 0x10000000u) != 0) throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(PackedColorTargetName(color.packing)) + " color targets are unsupported");
+    if (WordPacked(color.packing) && color.packing != ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && (info & 0x10000000u) != 0) throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(PackedColorTargetName(color.packing)) + " color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 10_11_11 unorm color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets are unsupported");
     for (std::uint32_t word = 0; word < 2; ++word) {
@@ -2814,7 +2858,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
         const auto dccBase = ((dccHigh == cx.end() ? 0ull : static_cast<std::uint64_t>(dccHigh->second & 0xffu)) << 40u) | (static_cast<std::uint64_t>(read(cx, 0x325 + stride)) << 8u);
         if (maxMip == 0) {
             color.dccAddress = dccBase;
-            color.dccAlphaOnMsb = DccAlphaOnMsb(color.format, swap);
+            color.dccAlphaOnMsb = DccAlphaOnMsb(DccClearFormat(color), swap);
             color.dccPipeAligned = ((attrib3 >> 30u) & 1u) != 0;
             if (sliceBytes != 0) color.dccAddress += slice * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
             if (color.samples > 1) {
@@ -2824,7 +2868,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
             }
         } else if (!volume && color.arrayLastSlice == 0 && slice == 0) {
             color.chainDccAddress = dccBase;
-            color.dccAlphaOnMsb = DccAlphaOnMsb(color.format, swap);
+            color.dccAlphaOnMsb = DccAlphaOnMsb(DccClearFormat(color), swap);
             color.dccPipeAligned = ((attrib3 >> 30u) & 1u) != 0;
             if (color.dccPipeAligned && ColorTextureTileMode(color.tileMode) == TextureTileMode::kR64KBX && !RuntimeSwitches::Set(RuntimeSwitch::NoDccMipFastClear)) {
                 if (const auto offset = DccMipKeyOffset(color.surfaceExtent.width, color.surfaceExtent.height, color.elementBytes, color.mipCount, std::min(firstTailLevel, color.mipCount), color.mip)) color.dccAddress = dccBase + *offset;

@@ -68,6 +68,8 @@ struct ImageTableReuseCounts {
     std::uint64_t decodesShared = 0;
     std::uint64_t columnHits = 0;
     std::uint64_t columnInsertions = 0;
+    std::uint64_t bindlessColumns = 0;
+    std::uint64_t bindlessColumnsShared = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -106,6 +108,7 @@ public:
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey);
+    static std::shared_ptr<const ResolvedImageTables> UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);

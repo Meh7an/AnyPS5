@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -415,6 +416,8 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: layout = {4, {8, 8, 8, 8}, Kind::Unorm}; return true;
         case VK_FORMAT_R8G8B8A8_SNORM: layout = {4, {8, 8, 8, 8}, Kind::Snorm}; return true;
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: layout = {4, {5, 5, 5, 1}, Kind::Unorm}; return true;
         case VK_FORMAT_R8G8B8A8_UINT: layout = {4, {8, 8, 8, 8}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_SINT: layout = {4, {8, 8, 8, 8}, Kind::Sint}; return true;
         case VK_FORMAT_R32G32_UINT: layout = {2, {32, 32}, Kind::Uint}; return true;
@@ -537,6 +540,10 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
     return uniform ? ByteKeys(first) : DccKeys::Mixed;
 }
 
+VkFormat clearFormat(const GuestTextureResource& resource) {
+    return resource.packedNibbles ? VK_FORMAT_B4G4R4A4_UNORM_PACK16 : DccClearTextureFormat(resource.format);
+}
+
 DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized);
 
 DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
@@ -548,7 +555,7 @@ DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t gue
     if (keys == DccKeys::Uncompressed || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
     if (DccClearTextureFormat(resource.format) == ResolveTextureFormat(resource.format) && IsConvertedTextureFormat(resource.format) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float)))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(resource.format) + " is not implemented");
     std::byte probe[16]{};
-    if (!IsDccClear(keys) || !FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) {
+    if (!IsDccClear(keys) || !FillDccClear(clearFormat(resource), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) {
         static AgcDriver::Mutex reportedMutex;
         static std::set<std::pair<std::uint64_t, int>> reported;
         std::lock_guard lock(reportedMutex);
@@ -850,12 +857,114 @@ void ReadTextureSurface(const GuestTextureResource& resource, DccKeys keys, std:
     // Named for the [hooksync] attribution: the read goes through the flush hook.
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureRead);
     if (keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) GuestMemory::ReadCommitted(resource.baseAddress, bytes);
-    else FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, bytes);
+    else FillDccClear(clearFormat(resource), keys, resource.dccAlphaOnMsb, bytes);
     if (keys == DccKeys::ClearSingle) ExpandSingleBlocks(bytes, BytesPerElement(resource.format));
 }
 
 bool SingleKeysReadable(const GuestTextureResource& resource) {
     return KeyBytes % BytesPerElement(resource.format) == 0;
+}
+
+namespace {
+
+struct NotedSingleElement {
+    SingleElementWrite write;
+    std::uint64_t note;
+    std::uint64_t recorderId;
+};
+
+std::mutex& singleElementsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<NotedSingleElement>& singleElements() {
+    static auto* elements = new std::vector<NotedSingleElement>();
+    return *elements;
+}
+
+std::optional<std::uint32_t> exactChannel(Kind kind, std::uint32_t bits, std::uint32_t value) {
+    if (value == 0u) return 0u;
+    if (kind == Kind::Float && bits == 32u) return value;
+    if (kind == Kind::Float && bits == 16u) {
+        const auto exponent = (value >> 23u) & 0xffu;
+        if ((value & 0x1fffu) != 0u || exponent < 113u || exponent > 142u) return std::nullopt;
+        return ((value >> 16u) & 0x8000u) | ((exponent - 112u) << 10u) | ((value >> 13u) & 0x3ffu);
+    }
+    if (kind == Kind::Unorm || kind == Kind::Snorm || kind == Kind::Float) return value == 0x3f800000u ? std::optional(static_cast<std::uint32_t>(One(kind, bits))) : std::nullopt;
+    if (kind == Kind::Uint) return bits >= 32u || value < (1u << bits) ? std::optional(value) : std::nullopt;
+    return std::nullopt;
+}
+
+}
+
+std::optional<SingleElementWrite> MatchSingleElementWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
+    static constexpr std::array<std::uint32_t, 9> kernel{0xd7460004u, 0x04010c08u, 0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0xe01c2000u, 0x80000004u, 0xbf810000u};
+    if (userData.size() != 8u || packet.size() < 5u || indirectArguments != 0u) return std::nullopt;
+    if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
+    if (compute.numThreads != std::array<std::uint32_t, 3>{64u, 1u, 1u} || !compute.groupIdEnable[0] || compute.threadIdComponentCount == 0u || compute.threadIdComponentCount > 3u) return std::nullopt;
+    if (packet[1] == 0u || packet[2] != 1u || packet[3] != 1u || (packet[4] & 0x3u) != 0x1u) return std::nullopt;
+    const auto stride = (userData[1] >> 16u) & 0x3fffu;
+    const bool swizzled = ((userData[1] >> 31u) & 1u) != 0u;
+    const bool addTid = ((userData[3] >> 23u) & 1u) != 0u;
+    if (stride == 0u || swizzled || addTid || (userData[3] >> 30u) != 0u) return std::nullopt;
+    const std::uint64_t threads = (packet[4] & 0x20u) != 0u ? packet[1] : static_cast<std::uint64_t>(packet[1]) * 64u;
+    const auto address = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xffffu) << 32u);
+    if (address == 0u || userData[2] == 0u || threads < userData[2]) return std::nullopt;
+    const auto format = (userData[3] >> 12u) & 0x7fu;
+    Layout layout{};
+    try {
+        if (!LayoutFor(ResolveTextureFormat(format), layout)) return std::nullopt;
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+    SingleElementWrite write{address, static_cast<std::size_t>(userData[2]) * stride, stride, 0u, {}};
+    std::uint32_t bit = 0;
+    for (std::uint32_t channel = 0; channel < layout.channels; ++channel) {
+        if (((userData[3] >> (3u * channel)) & 7u) != 4u + channel) return std::nullopt;
+        const auto value = exactChannel(layout.kind, layout.bits[channel], userData[4u + channel]);
+        if (!value.has_value()) return std::nullopt;
+        for (std::uint32_t i = 0; i < layout.bits[channel]; ++i, ++bit) {
+            if (((*value >> i) & 1u) != 0u) write.element[bit / 8u] |= static_cast<std::byte>(1u << (bit % 8u));
+        }
+    }
+    write.elementBytes = bit / 8u;
+    return write.elementBytes <= stride ? std::optional(write) : std::nullopt;
+}
+
+void NoteSingleElementWrite(VkDevice device, const SingleElementWrite& write) {
+    const auto* recorder = Recorder::Active();
+    if (recorder == nullptr || recorder->Device() != device || write.bytes == 0u) return;
+    std::uint64_t note = 0;
+    bool covers = false;
+    for (const auto& pending : recorder->PendingWritesOver(write.address, write.bytes)) {
+        if (pending.note <= note) continue;
+        note = pending.note;
+        covers = pending.begin <= write.address && pending.end >= write.address + write.bytes;
+    }
+    std::lock_guard lock(singleElementsMutex());
+    auto& elements = singleElements();
+    std::erase_if(elements, [&](const NotedSingleElement& noted) { return write.address < noted.write.address + noted.write.bytes && noted.write.address < write.address + write.bytes; });
+    if (!covers) return;
+    constexpr std::size_t KeptElements = 64;
+    if (elements.size() >= KeptElements) elements.erase(elements.begin());
+    elements.push_back({write, note, recorder->Id()});
+}
+
+std::optional<std::array<std::uint32_t, 4>> PendingSingleElement(const Recorder& recorder, const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    const auto bytes = BytesPerElement(resource.format);
+    std::array<std::uint32_t, 4> pattern{};
+    if (bytes == 0u || bytes > sizeof(pattern) || sizeof(pattern) % bytes != 0u) return std::nullopt;
+    const auto newest = recorder.NewestWriteNote(resource.baseAddress, static_cast<std::size_t>(guestBytes));
+    if (newest == 0u) return std::nullopt;
+    std::lock_guard lock(singleElementsMutex());
+    const auto found = std::ranges::find_if(singleElements(), [&](const NotedSingleElement& noted) {
+        const auto& write = noted.write;
+        return noted.note == newest && noted.recorderId == recorder.Id() && write.elementBytes == bytes && KeyBytes % write.stride == 0u && write.address <= resource.baseAddress && resource.baseAddress + guestBytes <= write.address + write.bytes && (resource.baseAddress - write.address) % write.stride == 0u;
+    });
+    if (found == singleElements().end()) return std::nullopt;
+    for (std::size_t at = 0; at < sizeof(pattern); at += bytes) std::memcpy(reinterpret_cast<std::byte*>(pattern.data()) + at, found->write.element.data(), bytes);
+    return pattern;
 }
 
 bool ReadSingleElement(const GuestTextureResource& resource, std::span<std::byte> element) {
@@ -897,7 +1006,7 @@ namespace {
 DccKeys EncodedKeys(const GuestTextureResource& resource, DccKeys keys) {
     if (keys == DccKeys::ClearSingle && SingleKeysReadable(resource)) return keys;
     std::byte probe[16]{};
-    if (!IsDccClear(keys) || !FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) return DccKeys::Uncompressed;
+    if (!IsDccClear(keys) || !FillDccClear(clearFormat(resource), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) return DccKeys::Uncompressed;
     return keys;
 }
 
@@ -917,6 +1026,7 @@ struct KeyWaitTotals {
     std::atomic<std::uint64_t> noPending{0};
     std::atomic<std::uint64_t> known{0};
     std::atomic<std::uint64_t> fillsUncompressed{0};
+    std::atomic<std::uint64_t> depthHtile{0};
     std::atomic<std::uint64_t> synced{0};
 };
 
@@ -929,7 +1039,7 @@ KeyWaitTotals& KeyWaits() {
 
 DccKeyWaitCounts KeyWaitCounts() {
     const auto& totals = KeyWaits();
-    return {totals.calls.load(std::memory_order_relaxed), totals.noPending.load(std::memory_order_relaxed), totals.known.load(std::memory_order_relaxed), totals.fillsUncompressed.load(std::memory_order_relaxed), totals.synced.load(std::memory_order_relaxed)};
+    return {totals.calls.load(std::memory_order_relaxed), totals.noPending.load(std::memory_order_relaxed), totals.known.load(std::memory_order_relaxed), totals.fillsUncompressed.load(std::memory_order_relaxed), totals.synced.load(std::memory_order_relaxed), totals.depthHtile.load(std::memory_order_relaxed)};
 }
 
 bool DccKeyWritersPending(std::uint64_t metaAddress, std::size_t count) {
@@ -963,6 +1073,10 @@ std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, s
     }
     if (PendingFillsLeaveUncompressed(*recorder, resource, count)) {
         waits.fillsUncompressed.fetch_add(1, std::memory_order_relaxed);
+        return DccKeys::Uncompressed;
+    }
+    if (DepthHtileAt(resource.baseAddress, metaAddress)) {
+        waits.depthHtile.fetch_add(1, std::memory_order_relaxed);
         return DccKeys::Uncompressed;
     }
     waits.synced.fetch_add(1, std::memory_order_relaxed);

@@ -156,6 +156,7 @@ static void noteImportRoute(std::atomic<std::uint64_t>& route) {
     AgcDriver::ProfilePrint_nid_no_patch("[import-writeback] (10 s): %llu retiled into the import, %llu eligible but copied (host-memory import), %llu other\n", static_cast<unsigned long long>(importRouteDirect.exchange(0)), static_cast<unsigned long long>(importRouteHostBlocked.exchange(0)), static_cast<unsigned long long>(importRouteOther.exchange(0)));
 }
 std::atomic<std::uint64_t> guestNewerWriteBacks{0}, guestNewerExactBytes{0}, guestNewerPageBytes{0};
+std::atomic<std::uint64_t> recordedCpuUploads{0};
 std::atomic<std::uint64_t> partialUploads{0}, partialUploadBytes{0}, partialWriteBacks{0}, partialWriteBackBytes{0}, emptyWriteBacks{0}, coalescedWriteBacks{0}, unitsDropped{0}, unitsSuperseded{0}, clearHandOvers{0}, creationHandOvers{0}, handedOverSuperseded{0};
 // FlushPending listings skipped because no pending unit of the image lay inside the range, images
 // whose selected pending units were dropped because their memory is no longer registered (see
@@ -3481,6 +3482,10 @@ DccKeys StorageTexture::ProvedKeys() const {
     return *keys;
 }
 
+std::uint64_t StorageTexture::RecordedCpuUploads() {
+    return recordedCpuUploads.load(std::memory_order_relaxed);
+}
+
 std::uint64_t StorageTexture::SinglePassMoves() {
     return singlePassMoves.load(std::memory_order_relaxed);
 }
@@ -3960,9 +3965,24 @@ bool StorageTexture::compareUntracked(std::uint64_t address, std::size_t bytes, 
     return true;
 }
 
-bool SingleKeyColorFor(const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint64_t collected, DccSingleProof& proof, VkFormat format, DccKeys keys, VkClearColorValue& clear) {
-    if (keys != DccKeys::ClearSingle || !ProvedSingleUniform(resource, guestBytes, collected, proof)) return false;
+static std::optional<std::array<std::uint32_t, 4>> pendingSingleColor(const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    static const bool enabled = std::getenv("APS5_NO_PENDING_SINGLE_COLOR") == nullptr;
     const auto elementBytes = BytesPerElement(resource.format);
+    if (!enabled || elementBytes == 0 || elementBytes > sizeof(std::uint32_t) * 4 || sizeof(std::uint32_t) * 4 % elementBytes != 0) return std::nullopt;
+    if (!SingleKeysReadable(resource) || guestBytes < 256u || resource.baseAddress % 4u != 0 || !GuestMemory::GpuMutex().HeldByThisThread()) return std::nullopt;
+    const auto* recorder = Recorder::Active();
+    const auto bytes = static_cast<std::size_t>(guestBytes);
+    if (recorder == nullptr || !recorder->PendingWriteOverlaps(resource.baseAddress, bytes) || AnyShadowedOverlaps(resource.baseAddress, bytes)) return std::nullopt;
+    if (const auto element = PendingSingleElement(*recorder, resource, guestBytes)) return element;
+    const auto word = recorder->WordAfterPendingFills(resource.baseAddress, bytes);
+    return word.has_value() ? std::optional(std::array<std::uint32_t, 4>{*word, *word, *word, *word}) : std::nullopt;
+}
+
+bool SingleKeyColorFor(const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint64_t collected, DccSingleProof& proof, VkFormat format, DccKeys keys, VkClearColorValue& clear) {
+    if (keys != DccKeys::ClearSingle) return false;
+    const auto elementBytes = BytesPerElement(resource.format);
+    if (const auto filled = pendingSingleColor(resource, guestBytes)) return FillClearColor(format, elementBytes, *filled, clear);
+    if (!ProvedSingleUniform(resource, guestBytes, collected, proof)) return false;
     if (elementBytes == 0 || elementBytes > sizeof(std::uint32_t) * 4 || sizeof(std::uint32_t) * 4 % elementBytes != 0) return false;
     std::uint32_t pattern[4]{};
     auto* bytes = reinterpret_cast<std::byte*>(pattern);
@@ -4244,7 +4264,9 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         GuestMemory::ReadCommitted(descriptor.baseAddress, original);
     }
     {
-            Buffer staging(context, original.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            static const bool recorded = std::getenv("APS5_NO_RECORDED_CPU_UPLOADS") == nullptr;
+            const auto stagingBuffer = std::make_shared<Buffer>(context, original.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            auto& staging = *stagingBuffer;
             if (selectedCpu) {
                 for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
                     if (!cpuLayers[layer]) continue;
@@ -4253,11 +4275,32 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
                 }
             } else if (uploadedKeys == DccKeys::Uncompressed) std::memcpy(staging.Bytes().data(), original.data(), original.size());
             else ReadTextureSurface(descriptor, uploadedKeys, staging.Bytes().first(original.size()));
-            DeviceBuffer tiled(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            DeviceBuffer linear(context, static_cast<std::size_t>(linearBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            const auto tiledBuffer = std::make_shared<DeviceBuffer>(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const auto linearBuffer = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            auto& tiled = *tiledBuffer;
+            auto& linear = *linearBuffer;
             detiler.BeginBatch();
-            CommandBatch batch(context);
-            const auto commands = batch.Handle();
+            auto self = weak_from_this().lock();
+            auto* recorder = recorded && self != nullptr ? Recorder::Active() : nullptr;
+            std::optional<CommandBatch> batch;
+            auto timing = Recorder::NoTiming;
+            if (recorder != nullptr) {
+                static_cast<void>(recorder->Commands(PassBreak::Upload));
+                timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageUpload);
+                recorder->Keep(stagingBuffer, original.size());
+                recorder->Keep(tiledBuffer, tiled.Size());
+                recorder->Keep(linearBuffer, linear.Size());
+                keepStorageTexture(*recorder, std::move(self));
+                Recorder::CountBarriers(Recorder::CommandClass::StorageUpload, 4);
+                if (Recorder::BarrierValidate()) {
+                    const std::pair<VkImage, bool> written{image, true};
+                    recorder->NoteAccess(Recorder::CommandClass::StorageUpload, Recorder::Access{{}, {}, std::span(&written, 1), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT});
+                }
+                recordedCpuUploads.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                batch.emplace(context);
+            }
+            const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Upload) : batch->Handle();
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             if (selectedCpu) {
                 for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
@@ -4285,7 +4328,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toTransfer.image = image;
             toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
-            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (selectedCpu ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (selectedCpu || recorder != nullptr ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
             const auto regions = CopyRegions(selectedCpu ? &cpuLayers : nullptr);
             context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
             VkImageMemoryBarrier toGeneral = toTransfer;
@@ -4295,7 +4338,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
             APS5_LOG_CHARS_OUT_DEBUG("StorageTexture upload submit");
-            batch.SubmitAndWait();
+            if (batch) batch->SubmitAndWait();
+            else recorder->EndGpuTiming(timing, uploadedBytes);
             APS5_LOG_CHARS_OUT_DEBUG("StorageTexture upload done");
     }
     countStorageUpload(2, uploadedBytes);
@@ -5429,6 +5473,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
@@ -5459,6 +5504,12 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 at = stop;
             }
         }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
+        }
     }
     if (guarded.empty()) return;
     std::sort(guarded.begin(), guarded.end());
@@ -5473,7 +5524,6 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     std::size_t next = 0;
     for (const auto& [from, to] : stores) {
         auto at = from;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
         while (next < merged.size() && merged[next].second <= at) ++next;
         for (auto index = next; index < merged.size() && merged[index].first < to && at < to; ++index) {
             const auto cutFrom = std::max(at, merged[index].first);
@@ -5504,12 +5554,6 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
         for (std::uint32_t layer = first; layer < first + count && layer < layerUnmapped.size(); ++layer) layerUnmapped[layer] = false;
         anyUnmapped.store(std::find(layerUnmapped.begin(), layerUnmapped.end(), true) != layerUnmapped.end(), std::memory_order_release);
     }
-        aliased.clear();
-        GuestMemory::AliasWrittenRanges(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], aliased);
-        for (const auto& [begin, end] : aliased) {
-            guard(begin, end);
-            paged += end - begin;
-        }
     if (count != 0 && !anyLayerPending()) holdsClearFill = false;
     if (count != 0) {
         const auto begin = layerBegin(first);
@@ -6817,6 +6861,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         for (auto* texture : pending.textures) {
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
+            if (!texture->writtenOccasionally.load(std::memory_order_relaxed)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;

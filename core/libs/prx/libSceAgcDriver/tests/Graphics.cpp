@@ -3326,6 +3326,16 @@ void htileBufferMaskClearTests() {
     };
     const auto found = match(kernel, userData, compute, packet, 0);
     Require(found.has_value() && found->address == 0x508e350000ull && found->bytes == 0x40000u && found->mask == 0x3f0u && found->value == 0u, "the buffer variant of the HTILE mask kernel was not recognized with its range, mask and value");
+    Require(found->ClearsDepth() && !found->KeepsPlanes(false) && !found->KeepsPlanes(true), "an HTILE mask write of ZMask 0 does not count as a depth clear");
+    auto expanding = userData;
+    for (std::size_t word = 4; word < 8; ++word) expanding[word] = 0xfffc000fu;
+    for (std::size_t word = 8; word < 12; ++word) expanding[word] = 0u;
+    Require(!match(kernel, expanding, compute, packet, 0).has_value(), "an HTILE mask write of ZMask 0xf was taken for a depth clear");
+    const auto written = AgcDriver::Graphics::MatchHtileBufferMaskWrite(kernel, expanding, compute, packet, 0);
+    Require(written.has_value() && written->address == found->address && written->bytes == found->bytes && written->mask == 0u && written->value == 0xfffc000fu, "an HTILE mask write of ZMask 0xf was not recognized with its range, mask and value");
+    Require(!written->ClearsDepth() && written->KeepsPlanes(false) && !written->KeepsPlanes(true), "an HTILE mask write of ZMask 0xf and SMem 0 does not keep just the depth");
+    Require(AgcDriver::Graphics::HtileMaskClear{0x1000u, 0x100u, 0u, 0xfffff3ffu}.KeepsPlanes(true), "an HTILE mask write of ZMask 0xf and SMem 3 does not keep both planes");
+    Require(!AgcDriver::Graphics::HtileMaskClear{0x1000u, 0x100u, 0xfu, 0u}.KeepsPlanes(false) && !AgcDriver::Graphics::HtileMaskClear{0x1000u, 0x100u, 0xfu, 0u}.ClearsDepth(), "an HTILE mask write that keeps the old ZMask claims to know it");
     auto groups = packet;
     groups[4] = 0x41u;
     groups[1] = 0x100u;
@@ -3353,6 +3363,73 @@ void htileBufferMaskClearTests() {
     auto partial = packet;
     partial[4] = 0x63u;
     Require(!match(kernel, userData, compute, partial, 0).has_value(), "a partial-group buffer HTILE kernel dispatch was recognized");
+}
+
+void singleElementWriteTests() {
+    static constexpr std::array<std::uint32_t, 9> kernel{0xd7460004u, 0x04010c08u, 0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0xe01c2000u, 0x80000004u, 0xbf810000u};
+    constexpr std::uint32_t one = 0x3f800000u;
+    ShaderRecompiler::ShaderComputeStageInfo compute{};
+    compute.numThreads = {64u, 1u, 1u};
+    compute.groupIdEnable = {true, false, false};
+    compute.threadIdComponentCount = 1u;
+    const std::array<std::uint32_t, 5> packet{0u, 0x100u, 1u, 1u, 0x41u};
+    const auto match = [&](std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> color, std::uint32_t format, std::span<const std::uint32_t> dispatch) {
+        const std::array<std::uint32_t, 8> userData{0xd8ab0000u, 0x010000fbu, 0x3c00u, (format << 12u) | 0xfacu, color[0], color[1], color[2], color[3]};
+        return AgcDriver::Graphics::MatchSingleElementWrite(code, userData, compute, dispatch, 0);
+    };
+    const auto word = [](const AgcDriver::Graphics::SingleElementWrite& write) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, write.element.data(), sizeof(value));
+        return value;
+    };
+    constexpr std::uint32_t rgba8 = 56u;
+    const auto black = match(kernel, {0u, 0u, 0u, one}, rgba8, packet);
+    Require(black.has_value() && black->address == 0xfbd8ab0000ull && black->bytes == 0x3c0000u && black->stride == 256u && black->elementBytes == 4u && word(*black) == 0xff000000u, "the kernel that stores one color per 256 bytes was not recognized with its range and packed color");
+    Require(word(*match(kernel, {one, 0u, one, 0u}, rgba8, packet)) == 0x00ff00ffu, "the single color kernel packed another color");
+    Require(!match(kernel, {0x3f000000u, 0u, 0u, 0u}, rgba8, packet).has_value(), "a single color that needs rounding was accepted as exact");
+    Require(!match(kernel, {0x80000000u, 0u, 0u, 0u}, rgba8, packet).has_value(), "a negative zero was accepted as an exact color");
+    constexpr std::uint32_t rg16Float = 29u;
+    const auto half = match(kernel, {0xc61c4000u, 0xc61c4000u, 0u, 0u}, rg16Float, packet);
+    Require(half.has_value() && half->elementBytes == 4u && word(*half) == 0xf0e2f0e2u, "a single color of -10000 was not packed as two half floats");
+    Require(!match(kernel, {0xc61c4001u, 0u, 0u, 0u}, rg16Float, packet).has_value() && !match(kernel, {0x7f800000u, 0u, 0u, 0u}, rg16Float, packet).has_value() && !match(kernel, {0x33800000u, 0u, 0u, 0u}, rg16Float, packet).has_value(), "a float that a half float does not hold exactly was accepted");
+    auto few = packet;
+    few[1] = 0xefu;
+    Require(!match(kernel, {0u, 0u, 0u, one}, rgba8, few).has_value(), "a single color dispatch that misses its last records was recognized");
+    auto other = kernel;
+    other[2] ^= 1u;
+    Require(!match(other, {0u, 0u, 0u, one}, rgba8, packet).has_value(), "another kernel was taken for the single color one");
+    Require(!match(kernel, {0u, 0u, 0u, one}, 0u, packet).has_value(), "a single color kernel through an invalid format was recognized");
+}
+
+void htileClearedTileWriteTests() {
+    static constexpr std::array<std::uint32_t, 40> kernel{
+        0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x3608048fu, 0x360a068fu,
+        0x360c028fu, 0x360e008fu, 0x7d8408f9u, 0x06868680u, 0x7d840af9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+        0x7d840e80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0x020808f9u,
+        0x86060600u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+        0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
+    ShaderRecompiler::ShaderComputeStageInfo compute{};
+    compute.numThreads = {32u, 1u, 1u};
+    compute.groupIdEnable = {true, false, false};
+    compute.threadIdComponentCount = 1u;
+    const std::array<std::uint32_t, 5> userData{0x58910000u, 0x00100010u, 0x00002000u, 0x00005204u, 0u};
+    const std::array<std::uint32_t, 5> packet{0u, 0x2000u, 1u, 1u, 0x61u};
+    const auto match = [&](std::span<const std::uint32_t> code, std::span<const std::uint32_t> words, const ShaderRecompiler::ShaderComputeStageInfo& info, std::span<const std::uint32_t> dispatch, std::uint64_t indirect) {
+        return AgcDriver::Graphics::MatchHtileClearedTileWrite(code, words, info, dispatch, indirect);
+    };
+    const auto found = match(kernel, userData, compute, packet, 0);
+    Require(found.has_value() && found->address == 0x1058910000ull && found->bytes == 0x20000u && found->value == 0u, "the kernel that rewrites cleared HTILE tiles was not recognized with its range and value");
+    auto other = kernel;
+    other[24] ^= 1u;
+    Require(!match(other, userData, compute, packet, 0).has_value(), "another kernel was taken for the one that rewrites cleared HTILE tiles");
+    Require(!match(std::span(kernel).first(39), userData, compute, packet, 0).has_value(), "a truncated kernel was taken for the one that rewrites cleared HTILE tiles");
+    auto stride = userData;
+    stride[1] = 0x00080010u;
+    Require(!match(kernel, stride, compute, packet, 0).has_value(), "a cleared tile kernel with an 8-byte stride was recognized");
+    auto wave64 = compute;
+    wave64.numThreads = {64u, 1u, 1u};
+    Require(!match(kernel, userData, wave64, packet, 0).has_value(), "the cleared tile kernel matched with another group size");
+    Require(!match(kernel, userData, compute, packet, 0x1000u).has_value(), "an indirect cleared tile kernel dispatch was recognized");
 }
 
 void htileDepthClearTests() {
@@ -13210,6 +13287,17 @@ void unorm4_4_4_4TargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Unorm4_4_4_4 && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the 4_4_4_4 unorm packing");
     Require(state.color.partialWriteMask == 0u && state.blends[0].colorWriteMask == 0xfu && AgcDriver::Graphics::ExportTargetMerges(state).empty(), "a full write of a 4_4_4_4 unorm target merged into the target");
+    for (const auto& [swap, mapping, redMask, alphaMask] : {std::tuple{0u, 0xe4u, 0x000fu, 0xf000u}, std::tuple{1u, 0xc6u, 0x0f00u, 0xf000u}, std::tuple{2u, 0x1bu, 0xf000u, 0x000fu}, std::tuple{3u, 0x93u, 0x00f0u, 0x000fu}}) {
+        auto swapped = queue;
+        swapped.context[0x31c] = (swapped.context.at(0x31c) & ~(3u << 11u)) | (swap << 11u);
+        const auto order = "component swap " + std::to_string(swap);
+        const auto full = AgcDriver::Graphics::DecodeState(swapped);
+        Require(full.color.format == VK_FORMAT_R16_UINT && full.color.componentMapping == mapping && full.color.packing == ColorExportPacking::Unorm4_4_4_4, "a 4_4_4_4 unorm target with " + order + " did not decode to its component order");
+        swapped.context[0x8e] = 1u;
+        Require(AgcDriver::Graphics::DecodeState(swapped).color.partialWriteMask == redMask, "a red-only write of a 4_4_4_4 unorm target with " + order + " does not write its red bits");
+        swapped.context[0x8e] = 8u;
+        Require(AgcDriver::Graphics::DecodeState(swapped).color.partialWriteMask == alphaMask, "an alpha-only write of a 4_4_4_4 unorm target with " + order + " does not write its alpha bits");
+    }
     auto changed = queue;
     for (const auto& [targetMask, wordMask] : {std::pair{1u, 0xf000u}, std::pair{7u, 0xfff0u}, std::pair{8u, 0x000fu}, std::pair{0xau, 0x0f0fu}}) {
         changed.context[0x8e] = targetMask;
@@ -13395,7 +13483,11 @@ void unorm4_4_4_4TargetTests() {
                 reads += static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpImageRead ? 1u : 0u;
                 writes += static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpImageWrite ? 1u : 0u;
             }
-            Require(reads == 1u && writes == 1u && interlockShape(words) == "capability extension ordered begin end " && declaresEarlyFragmentTests(killing), "a killing 4_4_4_4 merge module under late tests of a draw without depth or stencil writes did not merge inside a pixel interlock after early tests");
+            Require(reads == 1u && writes == 1u && interlockShape(words) == "capability extension ordered begin end ", "a killing 4_4_4_4 merge module under late tests of a draw without depth or stencil writes did not merge inside a pixel interlock");
+            Require(!declaresEarlyFragmentTests(killing), "a killing 4_4_4_4 merge module of a draw that tests no depth or stencil declared early fragment tests");
+            auto tested = killing;
+            tested.context.pixel->targetMerges.at(0).depthStencilTests = true;
+            Require(declaresEarlyFragmentTests(tested), "a killing 4_4_4_4 merge module under late tests of a draw that tests depth declared no early fragment tests");
         }
         killing.context.pixel->targetMerges.at(0).depthStencilWrites = true;
         expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(killing)); }, "kills pixels under late tests of a draw writing depth or stencil");
@@ -13545,7 +13637,7 @@ void unorm4_4_4_4TargetTests() {
         unmergedCounting.context.pixel->targetMerges = {};
         static_cast<void>(ShaderRecompiler::Recompile(unmergedCounting));
     }
-    for (const auto& [number, swap] : {std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{0u, 0u}, std::pair{0u, 1u}, std::pair{0u, 3u}}) {
+    for (const auto& [number, swap] : {std::pair{1u, 1u}, std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{6u, 0u}, std::pair{7u, 3u}}) {
         changed = queue;
         changed.context[0x31c] = (changed.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
@@ -13553,7 +13645,8 @@ void unorm4_4_4_4TargetTests() {
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;
     changed.context[0x325] = 0x1234;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 4_4_4_4 unorm color targets");
+    const auto compressed = AgcDriver::Graphics::DecodeState(changed).color;
+    Require(compressed.dccAddress == 0x123400u && !compressed.dccAlphaOnMsb && AgcDriver::Graphics::DccClearFormat(compressed) == VK_FORMAT_B4G4R4A4_UNORM_PACK16 && AgcDriver::Graphics::SurfaceForTarget(compressed).packedNibbles, "a DCC-compressed 4_4_4_4 unorm target did not decode its keys and clear format");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets");
@@ -16955,7 +17048,9 @@ int main(int argc, char** argv) {
         DepthStencilTests();
         OneDimensionalColorTests();
         VolumeColorMipTests();
-        htileDepthClearTests();
+        singleElementWriteTests();
+    htileClearedTileWriteTests();
+    htileDepthClearTests();
         multisampledSingleClearTests();
         htileBufferMaskClearTests();
         memoryValueFillTests();

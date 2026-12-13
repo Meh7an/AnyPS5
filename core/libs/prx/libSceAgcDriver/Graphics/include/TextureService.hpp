@@ -53,6 +53,7 @@ struct BindlessPrepared {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
+    std::shared_ptr<void> unchangedOwner;
 };
 
 struct BindlessResolution {
@@ -70,6 +71,7 @@ struct BindlessResolution {
     mutable std::uint64_t pendingStores = 0;
     bool perUse = false;
     bool dcc = false;
+    std::uint64_t pinned = 0;
 };
 
 class BindlessResolver {
@@ -81,6 +83,11 @@ public:
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
+    }
+    virtual void CompareAhead(std::span<BindlessPrepared> prepared) { static_cast<void>(prepared); }
+    virtual bool RangePending(const BindlessPrepared& prepared) {
+        static_cast<void>(prepared);
+        return true;
     }
 };
 
@@ -98,6 +105,7 @@ class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
+    static constexpr std::uint64_t ReturnedFrames = 32u;
 
     struct Options {
         bool lazy = false;
@@ -128,6 +136,9 @@ public:
         std::uint64_t recordsChanged = 0;
         std::uint64_t revalidated = 0;
         std::uint64_t stale = 0;
+        std::uint64_t staleWritten = 0;
+        std::uint64_t staleKept = 0;
+        std::uint64_t unchangedAhead = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
         std::uint64_t refreshed = 0;
@@ -135,6 +146,7 @@ public:
         std::uint64_t retired = 0;
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
+        std::uint64_t returned = 0;
         std::uint64_t fullEvictions = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
@@ -169,6 +181,7 @@ public:
     TextureService& operator=(const TextureService&) = delete;
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
+    static constexpr std::uint64_t ShareOf(std::uint64_t sampledBudgetBytes) { return sampledBudgetBytes / 4u * 3u; }
 
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
@@ -217,6 +230,7 @@ private:
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        std::uint64_t returnedFrame = 0;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -251,6 +265,9 @@ private:
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
     std::uint64_t currentBudget();
+    bool returnedLately(const Entry& entry) const;
+    std::set<DeviceImageKeys::Key> renewUnchanged(std::unordered_map<DeviceImageKeys::Key, BindlessPrepared, KeyHash>& prepared);
+    void forgetEvicted();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
@@ -278,6 +295,7 @@ private:
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;
+    std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> evictedKeys;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;

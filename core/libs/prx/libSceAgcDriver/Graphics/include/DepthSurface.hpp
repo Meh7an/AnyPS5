@@ -84,6 +84,7 @@ struct WrittenStorageExtent {
 };
 void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents);
 bool DepthSurfaceAt(std::uint64_t address);
+bool DepthHtileAt(std::uint64_t address, std::uint64_t metadata);
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource);
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads);
@@ -105,8 +106,19 @@ struct HtileMaskClear {
     std::size_t bytes = 0;
     std::uint32_t mask = 0;
     std::uint32_t value = 0;
+    bool ClearsDepth() const { return ((mask | value) & 0xfu) == 0u; }
+    bool KeepsPlanes(bool stencilInHtile) const { return (value & 0xfu) != 0u && (!stencilInHtile || ((value >> 8u) & 0x3u) != 0u); }
 };
+std::optional<HtileMaskClear> MatchHtileBufferMaskWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
+struct HtileClearedTileWrite {
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    std::uint32_t value = 0;
+};
+std::optional<HtileClearedTileWrite> MatchHtileClearedTileWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
+std::vector<std::pair<std::uint64_t, std::size_t>> UnclearedDepthHtile(const Context& context, const HtileClearedTileWrite& write);
+void KeepUnclearedDepthHtile(const Context& context, std::span<const std::pair<std::uint64_t, std::size_t>> ranges);
 struct HtileClearedHiZPatch {
     std::uint64_t address = 0;
     std::size_t bytes = 0;

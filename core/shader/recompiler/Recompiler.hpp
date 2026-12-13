@@ -199,6 +199,11 @@ struct TargetBlend {
     bool operator==(const TargetBlend&) const = default;
 };
 
+constexpr bool ExtremeBlendControl(std::uint32_t control) {
+    const auto combine = (control >> 5u) & 7u;
+    return combine == 2u || combine == 3u;
+}
+
 struct TargetMerge {
     std::uint8_t target = 0;
     std::uint32_t mask = 0;
@@ -268,6 +273,11 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 32> sampleLocations{};
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
+
+    [[nodiscard]] std::optional<std::uint8_t> RuntimeQuadPixelMask() const {
+        if (quadPixelMask == 0xfu || quadSampleMask != std::array<std::uint16_t, 4>{0xffffu, 0xffffu, 0xffffu, 0xffffu}) return std::nullopt;
+        return quadPixelMask;
+    }
 };
 
 struct ShaderVertexBufferResource {

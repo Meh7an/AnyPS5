@@ -1,6 +1,8 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -32,6 +34,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <thread>
 #include <span>
 #include <string>
 #include <vector>
@@ -876,6 +879,45 @@ std::vector<std::uint32_t> Group(const Outcome& outcome, std::uint32_t group, st
 
 bool Faulted(const Outcome& outcome) {
     return outcome.log.find("image table:") != std::string::npos;
+}
+
+void SharedStagesBuildOnce(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::State& state, std::span<const AgcDriver::Graphics::CompiledShader> shaders) {
+    std::vector<AgcDriver::Graphics::State> states(6u, state);
+    for (std::size_t index = 0; index < states.size(); ++index) {
+        for (auto& blend : states[index].blends) blend.colorWriteMask = static_cast<VkColorComponentFlags>(index + 1u);
+        Require(device.QueueGraphicsLibrariesAhead(shaders, &states[index]), "image table: a pipeline with another write mask was not queued ahead");
+    }
+    std::function<void(std::size_t)> build = [&](std::size_t index) {
+        static_cast<void>(device.PrebuildGraphicsLibrariesOnFirstVisit(state.stages, shaders, true, &states[index], [&build, index] { build(index); }));
+    };
+    {
+        std::vector<std::jthread> builders;
+        for (std::size_t index = 0; index < states.size(); ++index) builders.emplace_back([&build, index] { build(index); });
+    }
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto before = AgcDriver::Graphics::PipelineStoreTotals();
+    for (const auto& variant : states) {
+        Require(!device.QueueGraphicsLibrariesAhead(shaders, &variant), "image table: a pipeline sharing stages with others was lost");
+        static_cast<void>(device.PrebuildGraphicsLibrariesOnFirstVisit(state.stages, shaders, false, &variant));
+    }
+    const auto after = AgcDriver::Graphics::PipelineStoreTotals();
+    Require(after.misses == before.misses, "image table: a pipeline sharing stages with others was built again");
+}
+
+void DrawBuiltAhead(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::State& state, const AgcDriver::Pm4::DrawParameters& draw, std::span<const AgcDriver::Graphics::CompiledShader> shaders) {
+    if (AgcDriver::Graphics::BindlessHeapStages(shaders) == 0u || !device.QueueGraphicsLibrariesAhead(shaders, &state)) {
+        device.Draw(state, draw, shaders);
+        return;
+    }
+    Require(!device.QueueGraphicsLibrariesAhead(shaders, &state), "image table: a queued heap draw was queued a second time");
+    static_cast<void>(device.PrebuildGraphicsLibrariesOnFirstVisit(state.stages, shaders, true, &state));
+    const auto before = AgcDriver::Graphics::PipelineStoreTotals();
+    device.Draw(state, draw, shaders);
+    const auto after = AgcDriver::Graphics::PipelineStoreTotals();
+    if (std::getenv("APS5_SYNC_DRAWS") == nullptr) return;
+    const bool ahead = std::getenv("APS5_NO_PIPELINES_AHEAD") == nullptr;
+    if (ahead) SharedStagesBuildOnce(device, state, shaders);
+    Require(ahead ? after.misses == before.misses && after.hits > before.hits : after.misses > before.misses, "image table: a heap draw " + std::string(ahead ? "did not find the whole pipeline built ahead" : "found a whole pipeline although it is not built ahead") + " (" + std::to_string(after.misses - before.misses) + " built, " + std::to_string(after.hits - before.hits) + " found)");
 }
 
 bool BindlessHeap() {
@@ -3147,7 +3189,7 @@ std::pair<std::uint64_t, std::uint64_t> DrawTables(AgcDriver::VulkanDevice& devi
     state.blends = {state.blend};
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
-    device.Draw(state, draw, shaders);
+    DrawBuiltAhead(device, state, draw, shaders);
     device.WaitIdle();
     return {vertexResult.PipelineVariantId(), pixelResult.PipelineVariantId()};
 }
@@ -3408,7 +3450,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     state.blends = {state.blend};
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
-    device.Draw(state, draw, shaders);
+    DrawBuiltAhead(device, state, draw, shaders);
     device.WaitIdle();
     PixelDraw result;
     result.vertexHeap = vertexResult.bindlessHeap;
@@ -3818,7 +3860,7 @@ MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {};
-    device.Draw(state, draw, shaders);
+    DrawBuiltAhead(device, state, draw, shaders);
     device.WaitIdle();
     MeshPixelDraw result;
     result.pixel.vertexHeap = meshResult.bindlessHeap;

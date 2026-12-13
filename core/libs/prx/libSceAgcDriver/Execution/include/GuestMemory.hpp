@@ -263,6 +263,7 @@ public:
     std::uint32_t Waiters() const { return waiters.load(std::memory_order_relaxed); }
 
 private:
+    void giveWay();
     void enter();
     void block();
     bool tryEnter();
@@ -276,6 +277,8 @@ private:
 };
 GpuMutexType& GpuMutex();
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
+void GiveWayOnThisThread();
+void SetGpuWaitersFirst(bool first);
 // Called on the thread that just gave up its outermost hold, right after the mutex was released:
 // work the hold deferred to run without it (the recorder's release of the objects completed batches
 // kept). One hook, set once; it must not take GpuMutex itself.

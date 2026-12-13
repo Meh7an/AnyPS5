@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
@@ -9,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -152,6 +154,8 @@ int Run(AgcDriver::VulkanDevice& device, std::uint32_t maximumVersion) {
     static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(vertex.spirv, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
     static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(fragment.spirv, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
 #endif
+    vertex.variantId = 0x72656374'00000001ull ^ maximumVersion;
+    fragment.variantId = 0x72656374'00000002ull ^ maximumVersion;
     vertex.parameterExports = {0u};
     fragment.fragmentParameters = {{0u, 0u, false, false}};
     const auto rectangle = ShaderRecompiler::BuildRectListShaders(vertex, fragment, target);
@@ -176,8 +180,20 @@ int Run(AgcDriver::VulkanDevice& device, std::uint32_t maximumVersion) {
     state.blend.colorWriteMask = 15u;
     state.blends = {state.blend};
     pixels.fill(std::byte{0});
+    const bool ahead = device.GraphicsPipelineLibraries() && std::getenv("APS5_NO_PIPELINES_AHEAD") == nullptr;
+    if (ahead) {
+        Require(device.QueueGraphicsLibrariesAhead(shaders, &state), "a rect-list draw was not queued ahead");
+        Require(!device.QueueGraphicsLibrariesAhead(shaders, &state), "a queued rect-list draw was queued a second time");
+        auto stencil = state;
+        stencil.stencilFront.reference = 1u;
+        Require(device.QueueGraphicsLibrariesAhead(shaders, &stencil), "a rect-list draw with another stencil reference was not queued ahead");
+        static_cast<void>(device.PrebuildGraphicsLibrariesOnFirstVisit(state.stages, shaders, true, &state));
+    }
+    const auto before = AgcDriver::Graphics::PipelineStoreTotals();
     device.Draw(state, {0u, 3u, 0u, 1u, 0u, false}, shaders);
     device.WaitIdle();
+    const auto after = AgcDriver::Graphics::PipelineStoreTotals();
+    if (std::getenv("APS5_SYNC_DRAWS") != nullptr) Require(ahead ? after.misses == before.misses && after.hits > before.hits : after.misses > before.misses, ahead ? "a rect-list draw did not find its pipeline built ahead" : "a rect-list draw found a pipeline nothing had built");
 
     const std::array<std::array<std::uint32_t, 3>, 4> corners{{
         {0u, Extent - 1u, 0u},

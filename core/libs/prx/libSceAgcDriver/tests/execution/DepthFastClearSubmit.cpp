@@ -7,6 +7,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "DepthFastClearHarness.hpp"
 #include "VulkanTestDevice.hpp"
@@ -18,6 +20,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +32,7 @@
 #include <span>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -45,12 +49,18 @@ constexpr auto HtileFillBytes = static_cast<std::uint32_t>(HtileBytes);
 
 class GuestBlock {
 public:
-    GuestBlock() {
+    explicit GuestBlock(bool watched = false) {
         constexpr std::size_t bytes = 65536;
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (watched) {
+            block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+            GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+        } else {
+            block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        }
 #else
         block = static_cast<std::uint8_t*>(std::aligned_alloc(bytes, bytes));
+        if (watched && block != nullptr) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
 #endif
         Require(block != nullptr, "depth fast clear submit: cannot allocate a guest block");
         std::memset(block, 0, bytes);
@@ -71,6 +81,11 @@ private:
 GuestBlock& NewBlock() {
     static auto* blocks = new std::deque<GuestBlock>();
     return blocks->emplace_back();
+}
+
+GuestBlock& NewWatchedBlock() {
+    static auto* blocks = new std::deque<GuestBlock>();
+    return blocks->emplace_back(true);
 }
 
 std::uint32_t Low(std::uint64_t value) { return static_cast<std::uint32_t>(value); }
@@ -485,6 +500,80 @@ void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& s
 
 }
 
+void RecordedMaskWriteKeepsDepthWithoutWait(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    struct Case {
+        bool stencil;
+        std::uint32_t value;
+        bool known;
+    };
+    for (const auto& [stencil, value, known] : {Case{false, 0xfffc000fu, true}, Case{true, 0xfffff30fu, true}, Case{true, 0xfffff00fu, false}}) {
+        auto& htile = NewBlock();
+        const Surface surface{NewBlock().Address(), stencil ? NewBlock().Address() : 0, htile.Address(), stencil, stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT};
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const std::array<std::uint32_t, 4> words{value | 0x10u, value | 0x20u, value | 0x40u, value | 0x80u};
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes, words), "the words of the HTILE mask write were not recorded on the GPU");
+            device.NoteHtileMask({htile.Address(), HtileFillBytes, 0xf0u, value});
+        }
+        const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == 0u, "an HTILE mask write of a ZMask that is not 0 cleared the depth");
+        Require((AgcDriver::Graphics::Recorder::ThreadHookWaits() == waits) == known, known ? "the bind of the depth target waited for the GPU to run a mask write that cannot clear it" : "the bind after a mask write that may clear the stencil did not read the HTILE back");
+        if (known) Require(WordsAt(htile, 0)[0] == (value | 0x10u), "the bind after an HTILE mask write that keeps both planes changed the HTILE");
+    }
+}
+
+void ClearedTileWriteKeepsKnownHtile(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::puts("known HTILE across a tile write not run: guest memory is not write-watched");
+        return;
+    }
+    auto& polled = NewBlock();
+    for (const bool otherWrite : {false, true}) {
+        auto& htile = NewWatchedBlock();
+        const Surface surface{NewBlock().Address(), 0, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes, std::array<std::uint32_t, 4>{}), "the clear of the HTILE was not recorded on the GPU");
+        }
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        for (std::uint32_t attempt = 0; attempt < 64u && AgcDriver::GuestMemory::CollectWrites(htile.Address(), HtileFillBytes) == 0; ++attempt) {
+            device.WaitIdle();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                static_cast<void>(device.FillBuffer(polled.Address(), 256u, std::array<std::uint32_t, 4>{}));
+            }
+            Require(Draw(device, shaders, surface, {.depthWrite = true}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        }
+        if (AgcDriver::GuestMemory::CollectWrites(htile.Address(), HtileFillBytes) == 0) {
+            std::puts("known HTILE across a tile write not run: imported guest memory does not return to the write watch");
+            return;
+        }
+        AgcDriver::GuestMemory::FlushGpuWrites(htile.Address(), HtileFillBytes);
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == 0u, "a second draw at depth 0.5 passed LESS");
+        const AgcDriver::Graphics::HtileClearedTileWrite write{htile.Address(), HtileFillBytes, 0u};
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto known = device.UnclearedDepthHtile(write);
+            Require(known.size() == 1u && known.front().first == htile.Address(), "a depth HTILE read as not cleared is not known before the tile write");
+            const std::array<std::uint32_t, 4> words{0xfffc000fu, 0xfffc001fu, 0xfffc002fu, 0xfffc003fu};
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes, words), "the words of the tile write were not recorded on the GPU");
+            device.KeepUnclearedDepthHtile(known);
+            if (otherWrite) {
+                Require(device.FillBuffer(htile.Address(), HtileFillBytes, words), "the second write over the HTILE was not recorded on the GPU");
+                Require(device.UnclearedDepthHtile(write).empty(), "an HTILE with an unknown pending write counts as known");
+            } else {
+                Require(device.UnclearedDepthHtile(write).size() == 1u, "an HTILE known across a tile write is not known for the next one");
+            }
+        }
+        const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+        Require(Draw(device, shaders, surface, {.depthWrite = true}) == 0u, "a write of cleared HTILE tiles cleared the depth");
+        Require((AgcDriver::Graphics::Recorder::ThreadHookWaits() != waits) == otherWrite, otherWrite ? "the bind did not read the HTILE an unknown write covers" : "the bind of the depth target waited for a tile write that cannot clear it");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         BufferPatternFillMatches();
@@ -517,6 +606,8 @@ int main(int argc, char** argv) {
             RecordedFillClearsWithoutWait(*device, shaders);
             RecordedMaskClearClearsWithoutWait(*device, shaders);
             RecordedMaskKeepingZMaskReadsBack(*device, shaders);
+            RecordedMaskWriteKeepsDepthWithoutWait(*device, shaders);
+            ClearedTileWriteKeepsKnownHtile(*device, shaders);
             DispatchFillClearsDepth(*device, shaders);
             DispatchBufferPatternFillClearsDepth(*device, shaders);
             UnknownKernelClearsTwice(*device, shaders);

@@ -269,7 +269,6 @@ std::uint64_t ImageMirrorSerial(const Context& context, std::uint64_t address, s
 // prints the [address-sync] leases line every 10 s from LeaseCounters (cumulative).
 bool SyncLeaseWork();
 void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
-void FinishLeaseWork();
 void FinishLeaseWrites();
 bool LeaseWorkPending();
 bool LeaseWritesMayBePending();
@@ -315,6 +314,9 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    std::uint64_t updated = 0;
+    std::uint64_t updateKeptRanges = 0;
+    std::uint64_t updateRanges = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -525,6 +527,20 @@ public:
     bool SpaceHeld() const;
     void HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial);
     bool ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough);
+    struct UnlockedSpaceCounts {
+        std::uint64_t taken = 0;
+        std::uint64_t resumed = 0;
+        std::uint64_t lost = 0;
+        std::uint64_t absent = 0;
+        std::uint64_t stale = 0;
+        std::uint64_t mirrored = 0;
+    };
+    static UnlockedSpaceCounts UnlockedSpaces();
+    bool AcquireCurrentSpace();
+    bool SpaceAcquired() const { return space != nullptr; }
+    void ParkSpace();
+    void DeferCopies() { copiesDeferred = true; }
+    bool ResumeSpace();
     static void ReleaseRetainedSpaces(std::uint64_t recorder, std::uint64_t completedThrough);
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const;
     std::size_t CopiedBytes() const {
@@ -696,6 +712,8 @@ private:
     // holds only the regions outside it (V#s, snapshots, ranges copied per build).
     std::shared_ptr<const AddressSpace> space;
     std::weak_ptr<const AddressSpace> releasedSpace;
+    bool spaceParked = false;
+    bool copiesDeferred = false;
     std::uint64_t spaceHeldThrough = 0;
     std::uint64_t spaceHeldBy = 0;
     std::unique_ptr<RetainedAddressSpace> retention;

@@ -461,7 +461,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     struct BlockedWait {
         Driver& driver;
         std::uint32_t queue;
-        ~BlockedWait() { driver.noteWaitBlocked(queue, 0, false); }
+        BlockedWait(Driver& owner, std::uint32_t waiting) : driver(owner), queue(waiting) {
+            if (queue == 0) GuestMemory::SetGpuWaitersFirst(true);
+        }
+        ~BlockedWait() {
+            if (queue == 0) GuestMemory::SetGpuWaitersFirst(false);
+            driver.noteWaitBlocked(queue, 0, false);
+        }
     } blocked{*this, queue};
     static const bool pauseSpin = std::getenv("APS5_NO_PAUSE_SPIN") == nullptr;
     static const bool storeHeldResults = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") == nullptr;

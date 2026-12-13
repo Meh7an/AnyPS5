@@ -1,6 +1,7 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RefreshedRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -23,9 +24,11 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -2987,6 +2990,233 @@ void spaceReadAcrossImportsTests(const Context& context, const BdaTestAccess& ac
     for (std::size_t index = 0; index < 3; ++index) change(guest + index * piece, false);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
+}
+
+void refreshedRangesTests() {
+    constexpr std::size_t piece = 16384;
+    constexpr std::size_t pieces = 1500;
+    void* block = ::operator new(pieces * piece, std::align_val_t{65536});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    std::vector<std::uint8_t> mapped(pieces, 0u);
+    const auto toggle = [&](void* mutation, std::size_t index, bool renew) {
+        auto* range = guest + index * piece;
+        if (mapped[index] != 0u) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        if (mapped[index] == 0u || renew) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, true, true);
+        mapped[index] = mapped[index] == 0u || renew ? 1u : 0u;
+    };
+    using Span = std::pair<std::uint64_t, std::uint64_t>;
+    std::map<std::uint64_t, std::pair<std::uint64_t, std::weak_ptr<const GuestAllocations::Range>>> reference;
+    const auto referenceSpans = [&](const GuestAllocations::Lease& lease) {
+        std::map<std::uint64_t, std::pair<std::uint64_t, std::weak_ptr<const GuestAllocations::Range>>> next;
+        std::vector<Span> changed;
+        for (const auto& range : lease) {
+            next[range->address] = {range->bytes, range};
+            const auto found = reference.find(range->address);
+            if (found == reference.end() || found->second.second.owner_before(range) || range.owner_before(found->second.second)) changed.emplace_back(range->address, range->address + range->bytes);
+        }
+        for (const auto& [address, held] : reference) {
+            const auto found = next.find(address);
+            if (found == next.end() || found->second.second.owner_before(held.second) || held.second.owner_before(found->second.second)) changed.emplace_back(address, address + held.first);
+        }
+        std::sort(changed.begin(), changed.end());
+        std::vector<Span> merged;
+        for (const auto& span : changed) {
+            if (!merged.empty() && span.first <= merged.back().second) merged.back().second = std::max(merged.back().second, span.second);
+            else merged.push_back(span);
+        }
+        reference = std::move(next);
+        return merged;
+    };
+    AgcDriver::Graphics::RefreshedRanges refreshed;
+    std::mt19937 random(20261213u);
+    const auto mutate = [&](std::size_t count, bool renew) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        for (std::size_t change = 0; change < count; ++change) toggle(mutation, random() % pieces, renew && random() % 2u == 0u);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    std::size_t spans = 0;
+    for (std::size_t round = 0; round < 400u; ++round) {
+        if (round == 0u) mutate(2000u, false);
+        else if (round % 50u != 0u) mutate(round % 7u == 0u ? 200u : 1u + random() % 5u, true);
+        const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+        const auto expected = referenceSpans(lease);
+        const auto found = refreshed.Advance(lease);
+        Require(found == expected, "round " + std::to_string(round) + ": the block compare found " + std::to_string(found.size()) + " changed spans, a full compare " + std::to_string(expected.size()));
+        spans += found.size();
+    }
+    Require(spans > 1000u, "the registry compare test changed too little: " + std::to_string(spans) + " spans");
+    refreshed.Clear();
+    reference.clear();
+    {
+        const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+        Require(refreshed.Advance(lease) == referenceSpans(lease), "a cleared compare did not report every registered range");
+    }
+    auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+    for (std::size_t index = 0; index < pieces; ++index) {
+        if (mapped[index] != 0u) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + index * piece);
+    }
+    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    ::operator delete(block, std::align_val_t{65536});
+    std::cout << "registry compare: " << spans << " changed spans over 400 rounds equal a full compare\n";
+}
+
+void spaceUpdateTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t pieces = 24;
+    constexpr std::size_t window = 4 * piece;
+    if (!AddressSpaceCounters().enabled || std::getenv("APS5_NO_SPACE_UPDATE") != nullptr) return;
+    void* block = ::operator new(pieces * piece, std::align_val_t{window});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    const auto first = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(guest, 0x5a, pieces * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    SetHostImportWindow(window);
+    enum class Access { None, Read, Write, Cpu };
+    std::array<Access, pieces> model{};
+    const auto set = [&](std::size_t index, Access access) {
+        auto* range = guest + index * piece;
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (model[index] != Access::None) GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, range);
+        if (access != Access::None) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, range, piece, true, access == Access::Write, access != Access::Cpu);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        model[index] = access;
+    };
+    const auto check = [&](const std::string& what) {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto ranges = leased.AddressRanges();
+        for (std::size_t index = 0; index < pieces; ++index) {
+            const auto begin = first + index * piece;
+            const bool covered = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= begin && begin + piece <= range.end; });
+            const bool touched = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin < begin + piece && begin < range.end; });
+            const bool mapped = model[index] == Access::Read || model[index] == Access::Write;
+            Require(covered == mapped && touched == mapped, what + ": piece " + std::to_string(index) + (mapped ? " is missing from" : " is still in") + " the address space");
+            if (mapped) Require(HostImportCovers(importing, begin, piece), what + ": piece " + std::to_string(index) + " is mapped without an import");
+        }
+        for (std::size_t index = 1; index < ranges.size(); ++index) Require(ranges[index - 1].end <= ranges[index].begin, what + ": two regions of the address space overlap");
+        leased.WriteBack();
+    };
+    for (std::size_t index = 0; index < pieces; ++index) set(index, index % 8 < 4 ? Access::Write : Access::Read);
+    check("the first build");
+    auto before = AddressSpaceCounters();
+    set(1, Access::None);
+    check("a build after one removal");
+    auto after = AddressSpaceCounters();
+    Require(after.updated == before.updated + 1, "a build after one removal did not take the address space from the change log");
+    Require(after.updateKeptRanges - before.updateKeptRanges == pieces - 4, "a build after one removal kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges, expected the " + std::to_string(pieces - 4) + " outside its import window");
+    before = after;
+    set(1, Access::Write);
+    set(9, Access::Read);
+    check("a build after two changes");
+    after = AddressSpaceCounters();
+    Require(after.updated == before.updated + 1 && after.updateKeptRanges - before.updateKeptRanges == pieces - 8, "a build after changes in two import windows kept " + std::to_string(after.updateKeptRanges - before.updateKeptRanges) + " ranges");
+    std::uint32_t random = 0x2f6e2b1u;
+    const auto next = [&](std::uint32_t limit) {
+        random ^= random << 13u;
+        random ^= random >> 17u;
+        random ^= random << 5u;
+        return random % limit;
+    };
+    before = after;
+    for (std::uint32_t step = 0; step < 200; ++step) {
+        const auto changes = next(3) + 1u;
+        for (std::uint32_t change = 0; change < changes; ++change) set(next(pieces), static_cast<Access>(next(4)));
+        check("step " + std::to_string(step));
+    }
+    after = AddressSpaceCounters();
+    Require(after.updated - before.updated > 100, "only " + std::to_string(after.updated - before.updated) + " of 200 builds after a change took the address space from the change log");
+    std::cout << "address space update tests passed: " << after.updated - before.updated << " of 200 builds updated, " << after.updateKeptRanges - before.updateKeptRanges << " of " << after.updateRanges - before.updateRanges << " ranges kept\n";
+    for (std::size_t index = 0; index < pieces; ++index) set(index, Access::None);
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{window});
+}
+
+void unlockedSpaceTests(const Context& context, bool mirrored) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t pieces = 4;
+    if (!AddressSpaceCounters().enabled) return;
+    void* block = ::operator new(pieces * piece, std::align_val_t{piece});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    std::memset(guest, 0x5a, pieces * piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](std::size_t index, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest + index * piece, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + index * piece);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    const auto lockedRanges = [&] {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto ranges = leased.AddressRanges();
+        leased.WriteBack();
+        return std::vector(ranges.begin(), ranges.end());
+    };
+    const auto same = [](const auto& left, const auto& right) {
+        return std::ranges::equal(left, right, [](const auto& a, const auto& b) { return a.begin == b.begin && a.end == b.end && a.deviceAddress == b.deviceAddress && a.permissions == b.permissions; });
+    };
+    const auto* image = testImageBase(FixedImageConstants.data());
+    const auto registerImage = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) {
+            GuestAllocations::GuestAllocationsRegisterImage_nid_postfix(mutation, image);
+            const auto* constants = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(FixedImageConstants.data()) & ~std::uintptr_t{4095});
+            GuestAllocations::GuestAllocationsProtect_nid_postfix(mutation, constants, 4096, true, false, true, [] {});
+        } else {
+            GuestAllocations::GuestAllocationsUnregisterImage_nid_postfix(mutation, image);
+        }
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    if (mirrored) registerImage(true);
+    for (std::size_t index = 0; index < pieces; ++index) change(index, true);
+    {
+        GuestBufferMemory early(importing);
+        Require(!early.AcquireCurrentSpace() && !early.SpaceAcquired(), "an address space was taken before one was built for the registered memory");
+    }
+    const auto before = GuestBufferMemory::UnlockedSpaces();
+    const auto expected = lockedRanges();
+    const auto inMirror = reinterpret_cast<std::uintptr_t>(FixedImageConstants.data());
+    Require(std::ranges::any_of(expected, [&](const auto& range) { return range.begin <= inMirror && inMirror < range.end; }) == mirrored && (!mirrored || !HostImportCovers(importing, inMirror, 64)), "the read-only pages of the main image are not mirrored into the address space (" + std::to_string(expected.size()) + " ranges)");
+    const auto address = reinterpret_cast<std::uintptr_t>(guest);
+    const std::vector<std::byte> bytes(64, std::byte{0x5a});
+    {
+        GuestBufferMemory prepared(importing);
+        Require(prepared.AcquireCurrentSpace() && prepared.SpaceAcquired(), "the current address space was not taken");
+        prepared.AddSnapshot({address + 128, bytes});
+        prepared.AddWritable(address + piece + 256, 256);
+        prepared.UploadPrepare(true);
+        prepared.ParkSpace();
+        Require(!prepared.SpaceAcquired(), "a parked build still holds the address space");
+        Require(prepared.ResumeSpace() && prepared.SpaceAcquired(), "an unchanged address space was not taken again");
+        Require(prepared.ResumeSpace(), "a resumed build does not stay resumed");
+        prepared.UploadFinish(true);
+        const auto ranges = prepared.AddressRanges();
+        Require(same(ranges, expected), "a build prepared without the lock has another address table than a locked one");
+        prepared.WriteBack();
+    }
+    for (const bool add : {false, true}) {
+        GuestBufferMemory prepared(importing);
+        static_cast<void>(lockedRanges());
+        Require(prepared.AcquireCurrentSpace(), "the current address space was not taken before a change");
+        prepared.UploadPrepare(true);
+        prepared.ParkSpace();
+        change(pieces - 1, add);
+        Require(!prepared.ResumeSpace(), add ? "a build resumed over an address space that lacks new memory" : "a build resumed over an address space that still holds removed memory");
+        Require(!prepared.SpaceAcquired(), "a build that cannot resume holds an address space");
+    }
+    const auto after = GuestBufferMemory::UnlockedSpaces();
+    Require(after.taken - before.taken == 3 && after.resumed - before.resumed == 1 && after.lost - before.lost == 2, "the builds prepared without the lock were miscounted");
+    for (std::size_t index = 0; index < pieces; ++index) change(index, false);
+    if (mirrored) {
+        registerImage(false);
+        ClearImageMirrors(context.device);
+    }
+    ::operator delete(block, std::align_val_t{piece});
+    std::cout << "address space tests without the lock passed" << (mirrored ? " over a mirror of the main image\n" : "\n");
 }
 
 void spaceReadAcrossImportsWrittenTests(const Context& context) {
@@ -6029,6 +6259,10 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     spaceReadListTests(context);
     importWindowTests(context);
     spaceReadAcrossImportsTests(context, access);
+    refreshedRangesTests();
+    spaceUpdateTests(context);
+    unlockedSpaceTests(context, false);
+    unlockedSpaceTests(context, true);
     spaceReadAcrossImportsWrittenTests(context);
     spaceReadsAcrossImportsMergedTests(context, access);
     spacePatchedAfterImportChangeTests(context);

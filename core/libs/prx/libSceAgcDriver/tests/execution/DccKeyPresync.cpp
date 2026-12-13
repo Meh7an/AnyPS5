@@ -364,6 +364,49 @@ void RunTwoFormatViews(AgcDriver::VulkanDevice& device, const Scenario& clear, c
     Require(any, "a second view of one DCC range with another format did not read its stored texels");
 }
 
+void RunStreamedTexels(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* outputBlock) {
+    constexpr std::uint32_t Format5999 = 132;
+    auto scenario = Prepare(block, outputBlock, Format5999);
+    scenario.sampleData[10] = 0u;
+    scenario.sampleData[11] = 0u;
+    const auto sample = Compile(device, SampleSecondTexelCode, scenario.sampleData);
+    constexpr std::array<std::uint32_t, 2> Packed{0x81010100u, 0x80810080u};
+    constexpr std::array<std::array<float, 4>, 2> Expected{{{1.0f, 0.5f, 0.25f, 1.0f}, {0.5f, 0.5f, 0.125f, 1.0f}}};
+    Reset(scenario);
+    std::array<std::uint32_t, SurfaceBytes / sizeof(std::uint32_t)> written;
+    written.fill(0x80402010u);
+    AgcDriver::GuestMemory::Write(AddressOf(scenario.texels), std::as_bytes(std::span(written)), 4);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(sample, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(SampleSecondTexelCode.data()));
+        device.WaitIdle();
+    }
+    for (std::size_t round = 0; round < Packed.size(); ++round) {
+        const std::array<std::uint32_t, 4> pattern{Packed[round], Packed[round], Packed[round], Packed[round]};
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(AddressOf(scenario.texels), SurfaceBytes, pattern), "the fill of the texels was not recorded");
+        }
+        const auto before = AgcDriver::VulkanDevice::PresyncCounts();
+        auto prepared = device.PrepareDispatch(sample, {}, Threads, reinterpret_cast<std::uintptr_t>(SampleSecondTexelCode.data()));
+        Require(AgcDriver::VulkanDevice::PresyncCounts().presyncs == before.presyncs, "stage A waited for the fill of a sampled surface that the build uploads on the GPU");
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto waits = AgcDriver::Graphics::Recorder::ThreadHookWaits();
+            device.Dispatch(sample, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(SampleSecondTexelCode.data()), std::move(prepared));
+            Require(AgcDriver::Graphics::Recorder::ThreadHookWaits() == waits, "a texture built from a CPU snapshot waited for the GPU write over its texels");
+            device.WaitIdle();
+        }
+        for (std::uint32_t index = 0; index < Threads * 4u; ++index) {
+            float value = 0;
+            std::memcpy(&value, scenario.output + index, sizeof(value));
+            char message[160];
+            std::snprintf(message, sizeof(message), "component %u of thread %u of a texture filled by the GPU in round %zu is %g, expected %g", index % 4u, index / 4u, round, static_cast<double>(value), static_cast<double>(Expected[round][index % 4u]));
+            Require(value == Expected[round][index % 4u], message);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -404,6 +447,9 @@ int main() {
         RunTwoFormatViews(*device, clearView, storedView);
         RunMixedWordKeys(*device, fills);
         RunWordFillKeyBytes(*device, fills);
+        GuestBlock streamed;
+        GuestBlock streamedOutput;
+        RunStreamedTexels(*device, streamed.Data(), streamedOutput.Data());
         std::puts("DCC key pre-sync tests passed");
         return 0;
     } catch (const std::exception& error) {

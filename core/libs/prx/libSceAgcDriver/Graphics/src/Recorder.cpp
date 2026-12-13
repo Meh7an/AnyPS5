@@ -3082,9 +3082,13 @@ std::uint64_t Recorder::SamplesTotal() {
     return total;
 }
 
-void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
     if (open == nullptr) return;
     if (segmentMode()) {
+        if (!counted) {
+            if (commands == open->commands && open->segmentActive) endSegment(*open);
+            return;
+        }
         if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
@@ -4347,6 +4351,8 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     const auto end = address + bytes;
     open->writes.emplace_back(address, end);
     open->writeNotes.push_back(++writeNoteCount);
+    open->writeSlots.push_back(writeSlot);
+    QueueOrder::NoteWrite(writeNoteCount, writeSlot);
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
     open->writeWords.push_back(word);
@@ -4378,6 +4384,8 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // moves as well, so a poller re-consults the label table for a completion label.
     batch.writes.emplace_back(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
+    batch.writeSlots.push_back(QueueOrder::NoSlot);
+    QueueOrder::NoteWrite(writeNoteCount, QueueOrder::NoSlot);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
     batch.writeWords.push_back(-1);
@@ -4534,6 +4542,27 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return stores(*batch); });
 }
 
+bool Recorder::PendingWritesUnordered(std::uint64_t address, std::size_t bytes, std::uint8_t reader) const {
+    if (reader == QueueOrder::NoSlot) return false;
+    const auto end = address + bytes;
+    const auto unordered = [&](const Batch& batch) {
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            if (address >= batch.writes[index].second || batch.writes[index].first >= end) continue;
+            if (!QueueOrder::Unordered(reader, batch.writeSlots[index], batch.writeNotes[index])) return false;
+        }
+        return true;
+    };
+    if (open != nullptr && !unordered(*open)) return false;
+    if (!std::all_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return unordered(*batch); })) return false;
+    return std::all_of(finishing.begin(), finishing.end(), [&](const Batch* batch) { return unordered(*batch); });
+}
+
+Recorder::QueueWrites::QueueWrites(Recorder& owner, std::uint32_t queue) : recorder(owner), previous(std::exchange(owner.writeSlot, QueueOrder::SlotOf(queue))) {}
+
+Recorder::QueueWrites::~QueueWrites() {
+    recorder.writeSlot = previous;
+}
+
 bool Recorder::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
     return bytes != 0 && open != nullptr && overlaps(*open, address, address + bytes);
 }
@@ -4662,6 +4691,40 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
     if (open != nullptr) scan(*open);
     for (const auto& batch : inFlight) scan(*batch);
     return found;
+}
+
+std::optional<std::uint32_t> Recorder::WordAfterPendingFills(std::uint64_t address, std::size_t bytes) const {
+    auto writes = PendingWritesOver(address, bytes);
+    std::sort(writes.begin(), writes.end(), [](const PendingWrite& a, const PendingWrite& b) { return a.note > b.note; });
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{address, address + bytes}};
+    std::optional<std::uint32_t> landed;
+    for (const auto& write : writes) {
+        if (unwritten.empty()) break;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
+        bool covered = false;
+        for (const auto& [from, to] : unwritten) {
+            if (write.end <= from || to <= write.begin) {
+                rest.emplace_back(from, to);
+                continue;
+            }
+            covered = true;
+            if (from < write.begin) rest.emplace_back(from, write.begin);
+            if (write.end < to) rest.emplace_back(write.end, to);
+        }
+        unwritten = std::move(rest);
+        if (!covered) continue;
+        if (write.word < 0 || (landed.has_value() && *landed != static_cast<std::uint32_t>(write.word))) return std::nullopt;
+        landed = static_cast<std::uint32_t>(write.word);
+    }
+    if (!landed.has_value()) return std::nullopt;
+    for (const auto& [from, to] : unwritten) {
+        if (from % 4u != 0 || to % 4u != 0) return std::nullopt;
+        const auto* words = reinterpret_cast<const volatile std::uint32_t*>(from);
+        for (std::uint64_t index = 0; index < (to - from) / 4u; ++index) {
+            if (words[index] != *landed) return std::nullopt;
+        }
+    }
+    return landed;
 }
 
 void Recorder::PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {

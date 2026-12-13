@@ -2,7 +2,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WriteEvidence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include <array>
 #include <cstdlib>
 #include <cstring>
 
@@ -222,10 +226,53 @@ ShaderMemory::PendingWrite Driver::classifyPendingWrite(std::uint64_t address, s
 
 namespace {
 
+struct UnorderedPages {
+    struct Page {
+        std::uint64_t address = 0;
+        std::uint64_t version = 0;
+        bool known = false;
+    };
+    std::array<Page, 64> pages{};
+};
+
+struct UnorderedPagesTag;
+
+constexpr std::uint64_t UnorderedPageBytes = 4096;
+
+bool ReadsOnlyUnorderedWrites(std::uint64_t address, std::size_t bytes) {
+    if (!Graphics::QueueOrder::Enabled()) return false;
+    const auto reader = Graphics::QueueOrder::SlotOf(GuestMemory::CurrentPacket().queue);
+    if (reader == Graphics::QueueOrder::NoSlot) return false;
+    const auto page = address & ~(UnorderedPageBytes - 1);
+    const bool inPage = address + bytes <= page + UnorderedPageBytes;
+    auto& known = ThreadScratch<UnorderedPages, UnorderedPagesTag>().pages[(page / UnorderedPageBytes) % 64];
+    const auto version = Graphics::QueueOrder::Version(reader);
+    if (!inPage || !known.known || known.address != page || known.version != version) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        const auto* recorder = Graphics::Recorder::Active();
+        if (recorder == nullptr) return false;
+        if (inPage && recorder->PendingWritesUnordered(page, UnorderedPageBytes, reader)) known = {page, version, true};
+        else if (!recorder->PendingWritesUnordered(address, bytes, reader)) return false;
+    }
+    const std::array range{std::pair{address, address + bytes}};
+    return !Graphics::StorageTexture::AnyPendingOverlaps(range);
+}
+
 bool checksQueuedWrites() {
     return DrawPipeline::Active() || DrawFinisher::OnFinisherThread();
 }
 
+}
+
+ShaderMemory::PendingWrite Driver::orderPendingWrite(std::uint64_t address, std::size_t bytes, std::uint64_t ValidateCounters::*& reason, const PendingView& pending, std::span<std::byte> known) {
+    using Policy = ShaderMemory::PendingWrite;
+    const auto policy = classifyPendingWrite(address, bytes, reason, pending, known);
+    if (policy != Policy::Sync || reason == &ValidateCounters::syncedShadow || reason == &ValidateCounters::syncedLabel || reason == &ValidateCounters::syncedOff) return policy;
+    if (!ReadsOnlyUnorderedWrites(address, bytes)) return policy;
+    unorderedReads.fetch_add(1, std::memory_order_relaxed);
+    static const bool verify = std::getenv("APS5_VERIFY_UNORDERED_READS") != nullptr;
+    return verify ? Policy::VerifyRaw : Policy::Raw;
 }
 
 ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known) {
@@ -239,12 +286,15 @@ ShaderMemory::PendingWrite Driver::queryPendingWrite(std::uint64_t address, std:
             pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "known_value_verify");
             return Policy::VerifyKnownValue;
         }
-        if (queued == DrawPipeline::QueuedWrite::Unknown) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        if (queued == DrawPipeline::QueuedWrite::Unknown) {
+            const std::array<DrawPipeline::Range, 1> range{{{address, address + bytes}}};
+            pipeline.DrainWrites(range, DrawPipeline::DrainReason::Capture, 0x100, "unknown_write");
+        }
     }
     std::uint64_t ValidateCounters::*reason = nullptr;
     PendingView pending;
     pending.Load();
-    const auto policy = Get().classifyPendingWrite(address, bytes, reason, pending, known);
+    const auto policy = Get().orderPendingWrite(address, bytes, reason, pending, known);
     return queued == DrawPipeline::QueuedWrite::Stored && policy == Policy::None ? Policy::KnownValue : policy;
 }
 

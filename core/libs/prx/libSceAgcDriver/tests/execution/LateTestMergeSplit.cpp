@@ -219,6 +219,7 @@ struct Pass {
     std::uint32_t zFormat = 0;
     std::uint32_t aaMask = 0xffffffffu;
     std::uint32_t colorWidth = Width;
+    std::uint32_t countControl = 0;
 };
 
 void Submit(const Pass& pass, const char* what) {
@@ -244,7 +245,7 @@ void Submit(const Pass& pass, const char* what) {
         {0x111, std::bit_cast<std::uint32_t>(-(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(Height / 2.0f)},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
-        {0x000, pass.renderControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x000, pass.renderControl}, {0x001, pass.countControl}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
         {0x008, 0}, {0x009, std::bit_cast<std::uint32_t>(1.0f)}, {0x00a, 0}, {0x00b, 0},
         {0x010, 3}, {0x011, 0},
         {0x012, static_cast<std::uint32_t>(depth >> 8u)}, {0x014, static_cast<std::uint32_t>(depth >> 8u)},
@@ -336,7 +337,7 @@ void RunDepthClear() {
     Require(refused, what + " was split and drawn");
 }
 
-enum class Refusal { MaskExport, QuadMask, CountingQuery };
+enum class Refusal { MaskExport, QuadMask };
 
 void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     const bool maskExport = refusal == Refusal::MaskExport;
@@ -344,7 +345,7 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
     const std::array<float, 4> probeColor{1.0f, 0.5f, 0.25f, 1.0f};
     const auto* probe = PixelProgram(2, probeColor, false);
-    const std::string what = std::string("a late-test merge beside an additively blended RGBA8 target whose draw ") + (maskExport ? "exports a sample mask (DB_SHADER_CONTROL MASK_EXPORT_ENABLE, SPI_SHADER_Z_FORMAT 9)" : refusal == Refusal::QuadMask ? "runs with a quad pixel mask (PA_SC_AA_MASK_X0Y0_X1Y0 0x0000ffff)" : "runs while occlusion queries count samples");
+    const std::string what = std::string("a late-test merge beside an additively blended RGBA8 target whose draw ") + (maskExport ? "exports a sample mask (DB_SHADER_CONTROL MASK_EXPORT_ENABLE, SPI_SHADER_Z_FORMAT 9)" : "runs with a quad pixel mask (PA_SC_AA_MASK_X0Y0_X1Y0 0x0000ffff)");
     std::vector<std::uint32_t> before(layout.Bytes() / 4u);
     for (std::size_t index = 0; index < before.size(); ++index) before[index] = (12u << 5u) | (13u << 16u) | (14u << 27u) | static_cast<std::uint32_t>(index & 0x1fu);
     std::memcpy(ColorMemory, before.data(), layout.Bytes());
@@ -355,12 +356,6 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
     Pass refusedPass{Middle, killingBoth, DepthTest | DepthWrite | LessEqual, LateKill | (maskExport ? 0x100u : 0u), 0xffu, PremultipliedOver, VertexCode.data(), false, true};
     if (maskExport) refusedPass.zFormat = 9u;
     if (refusal == Refusal::QuadMask) refusedPass.aaMask = 0x0000ffffu;
-    if (refusal == Refusal::CountingQuery) {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        Require(recorder != nullptr, what + ": the driver has no command recorder to count samples");
-        recorder->CountSamples();
-    }
     Submit(refusedPass, what.c_str());
     Submit({ProbeLess, probe, DepthTest | Less, 0u, 0xfu, 0u}, (what + ", the depth probe").c_str());
     const auto stored = ReadBack(layout.Bytes());
@@ -537,6 +532,69 @@ struct Case {
     std::span<const Vertex> probe;
 };
 
+std::uint64_t CountedSamples() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "the driver has no command recorder to count samples");
+    recorder->CountSamples();
+    return recorder->SamplesTotal();
+}
+
+void RunCountingQuery(const ColorTargetLayout& layout) {
+    constexpr std::uint32_t countEveryPass = 0x11000100u;
+    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
+    const auto* killing = PixelProgram(0, splitColor, true);
+    const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
+    const auto* killingBoth = PixelProgram(6, splitColor, true, false, true);
+    for (const auto& [depthControl, kind] : {std::pair{DepthTest | DepthWrite | LessEqual, "writes depth"}, std::pair{DepthTest | LessEqual, "tests depth without writing it"}, std::pair{0u, "has no depth test"}}) {
+        for (const bool second : {false, true}) {
+            const std::string what = std::string("a late-test merge split that ") + kind + (second ? " beside a second target" : "") + " while occlusion queries count samples";
+            const bool occluded = (depthControl & DepthTest) != 0u;
+            const std::uint64_t surviving = (occluded ? Width - Half : Width) * Height / 2u;
+            std::vector<std::uint32_t> before;
+            std::array<std::uint64_t, 2> counts{};
+            for (const bool merged : {false, true}) {
+                static_cast<void>(ReadBack(layout.Bytes()));
+                static_cast<void>(ReadBack(layout.Bytes(), SecondMemory));
+                before = FillColor(layout);
+                std::memset(SecondMemory, 0, layout.Bytes());
+                Submit({BackgroundLess, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
+                Submit({OccluderLess, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the left occluder").c_str());
+                const auto start = CountedSamples();
+                Pass pass{Middle, second ? killingBoth : killing, depthControl, LateKill, second ? 0xffu : 0xfu, merged ? PremultipliedOver : 0u, VertexCode.data(), false, second};
+                pass.countControl = countEveryPass;
+                Submit(pass, what.c_str());
+                counts[merged ? 1u : 0u] = CountedSamples() - start;
+            }
+            Require(counts[0] == surviving, what + ": the draw without a merge counted " + std::to_string(counts[0]) + " samples, not the " + std::to_string(surviving) + " its kill and depth test leave");
+            Require(counts[1] == surviving, what + ": the split draw counted " + std::to_string(counts[1]) + " samples, not the " + std::to_string(surviving) + " its kill and depth test leave");
+            const auto stored = ReadBack(layout.Bytes());
+            const auto added = ReadBack(layout.Bytes(), SecondMemory);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    const auto index = layout.Offset(x, y) / 4u;
+                    const bool drawn = ((x ^ y) & 1u) == 0u && (!occluded || x >= Half);
+                    const auto expected = drawn ? Written(splitColor, before[index], true) : before[index];
+                    if (stored[index] == expected && (added[index] != 0u) == (drawn && second)) continue;
+                    char detail[192];
+                    std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) holds 0x%08x, expected 0x%08x (it held 0x%08x), and 0x%08x in the second target", x, y, stored[index], expected, before[index], added[index]);
+                    throw std::runtime_error(what + detail);
+                }
+            }
+        }
+    }
+    const std::string what = "a merge without a depth test whose killing shader adds to a counter while occlusion queries count samples";
+    const std::uint64_t surviving = Width * Height / 2u;
+    const auto added = Counted();
+    const auto start = CountedSamples();
+    Pass pass{Middle, PixelProgram(4, splitColor, true, true), 0u, LateKill, 0xfu, PremultipliedOver, VertexCode.data(), true};
+    pass.countControl = countEveryPass;
+    Submit(pass, what.c_str());
+    const auto samples = CountedSamples() - start;
+    Require(samples == surviving, what + ": counted " + std::to_string(samples) + " samples, not the " + std::to_string(surviving) + " its kill leaves");
+    Require(Counted() - added == surviving, what + ": added " + std::to_string(Counted() - added) + " to the counter, not once for each of the " + std::to_string(surviving) + " pixels its kill leaves");
+}
+
 void Run(const ColorTargetLayout& layout, const Case& run, const std::uint32_t* killing, const std::uint32_t* plain, const std::uint32_t* probe, const std::uint32_t* killingBoth = nullptr) {
     const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
     const std::array<float, 4> probeColor{1.0f, 0.5f, 0.25f, 1.0f};
@@ -639,11 +697,17 @@ int main(int argc, char** argv) {
             std::puts("a late-test merge whose draw clears depth was refused before either pass");
             return 0;
         }
-        if (argc == 2 && (std::string(argv[1]) == "--mask-export" || std::string(argv[1]) == "--quad-mask" || std::string(argv[1]) == "--counting-query")) {
-            const auto refusal = std::string(argv[1]) == "--mask-export" ? Refusal::MaskExport : std::string(argv[1]) == "--quad-mask" ? Refusal::QuadMask : Refusal::CountingQuery;
+        if (argc == 2 && std::string(argv[1]) == "--counting-query") {
+            RunCountingQuery(layout);
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge split under an occlusion query counted the samples its kill and depth test leave, once, with, without and beside depth writes");
+            return 0;
+        }
+        if (argc == 2 && (std::string(argv[1]) == "--mask-export" || std::string(argv[1]) == "--quad-mask")) {
+            const auto refusal = std::string(argv[1]) == "--mask-export" ? Refusal::MaskExport : Refusal::QuadMask;
             RunRefusedBeforeDepth(layout, refusal);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
-            std::printf("a late-test merge whose draw %s was skipped whole, depth and both targets unchanged\n", refusal == Refusal::MaskExport ? "exports a sample mask" : refusal == Refusal::QuadMask ? "runs with a quad pixel mask" : "runs while occlusion queries count samples");
+            std::printf("a late-test merge whose draw %s was skipped whole, depth and both targets unchanged\n", refusal == Refusal::MaskExport ? "exports a sample mask" : "runs with a quad pixel mask");
             return 0;
         }
         const auto* killing = PixelProgram(0, {0.5f, 0.25f, 0.125f, 0.5f}, true);

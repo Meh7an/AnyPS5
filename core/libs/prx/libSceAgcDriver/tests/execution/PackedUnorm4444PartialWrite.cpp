@@ -146,6 +146,7 @@ struct DrawSetup {
     std::uint64_t depth = 0;
     bool depthWrite = false;
     VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
+    std::uint32_t blendControl = 0;
 };
 
 struct Block {
@@ -206,7 +207,7 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block* keys = nullptr) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
@@ -215,6 +216,12 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    if (keys != nullptr) {
+        cx[0x31c] |= 0x10000000u;
+        cx[0x31e] = 0;
+        cx[0x325] = static_cast<std::uint32_t>(keys->Address() >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(keys->Address() >> 40u);
+    }
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_R16_UINT && color.componentMapping == 0x1bu && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
@@ -238,7 +245,8 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool partial = exportedMask != 0xfu;
+    const bool partial = exportedMask != 0xfu || setup.blendControl != 0u;
+    color.mergeBlend = setup.blendControl;
     color.partialWriteMask = partial ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
@@ -337,7 +345,7 @@ std::uint32_t DrawCase(AgcDriver::VulkanDevice& device, const AgcDriver::Graphic
     const auto drawn = Draw(device, color, mask, exportFormat, pixelCode, setup);
     char detail[160];
     std::snprintf(detail, sizeof(detail), "CB_TARGET_MASK 0x%x merged the word mask 0x%04x, not 0x%04x", mask, drawn, mask == 0xfu ? 0u : wordMask);
-    Require(drawn == (mask == 0xfu ? 0u : wordMask), detail);
+    Require(drawn == (mask == 0xfu && setup.blendControl == 0u ? 0u : wordMask), detail);
     return wordMask;
 }
 
@@ -425,24 +433,39 @@ void DepthRejection(AgcDriver::VulkanDevice& device, Block& block, const ColorTa
     ExpectWords(device, block, layout, expected, before, "an X merge at z 0.25 in front of every stored depth");
 }
 
-void CountedKill(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        Require(recorder != nullptr, "the test device has no command recorder to count samples");
-        recorder->CountSamples();
-    }
-    const auto before = Fill(block, 501u);
+void ExtremeBlends(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
     const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
-    std::string refusal;
-    try {
-        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
-    } catch (const std::exception& error) {
-        refusal = error.what();
+    for (const bool largest : {true, false}) {
+        for (const std::uint32_t mask : {0xfu, 0x5u}) {
+            const auto control = AgcDriver::Graphics::PackedExtremeBlendControl(largest ? 0x61610161u : 0x40000141u);
+            const std::uint32_t wordMask = mask == 0xfu ? 0xffffu : 0xf0f0u;
+            const auto before = Fill(block, largest ? 701u : 801u);
+            auto expected = before;
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < ScissorWidth; ++x) {
+                    auto& word = expected[layout.Offset(x, y) / 2u];
+                    std::uint32_t blended = 0;
+                    for (std::uint32_t shift = 0; shift < 16u; shift += 4u) {
+                        const auto source = (Packed(rgba) >> shift) & 0xfu;
+                        const auto stored = (word >> shift) & 0xfu;
+                        blended |= (largest ? std::max<std::uint32_t>(source, stored) : std::min<std::uint32_t>(source, stored)) << shift;
+                    }
+                    word = static_cast<std::uint16_t>((word & ~wordMask) | (blended & wordMask));
+                }
+            }
+            DrawCase(device, color, mask, wordMask, Float32Export, Float32Program(rgba), {.blendControl = control});
+            ExpectWords(device, block, layout, expected, before, std::string(largest ? "a MAX" : "a MIN") + " blend with CB_TARGET_MASK " + std::to_string(mask));
+        }
     }
-    Require(refusal.find("while occlusion queries count samples") != std::string::npos, "a merge that kills under late tests drew while occlusion queries count samples" + (refusal.empty() ? std::string() : ": " + refusal));
-    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba));
-    ExpectSurface(device, block, layout, before, Packed(rgba), 0xf000u, "a merged X write that kills nothing while occlusion queries count samples");
+    for (const auto refused : {0x40000101u, 0x61410161u, 0x40000181u}) {
+        std::string refusal;
+        try {
+            static_cast<void>(AgcDriver::Graphics::PackedExtremeBlendControl(refused));
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find("another function than one MIN or MAX") != std::string::npos, "a blend of a 4_4_4_4 unorm target that is not one MIN or MAX was accepted");
+    }
 }
 
 void ExpectKilled(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const std::vector<std::uint16_t>& before, std::uint32_t word, std::uint32_t wordMask, const std::string& what) {
@@ -456,6 +479,66 @@ void ExpectKilled(AgcDriver::VulkanDevice& device, const Block& block, const Col
             char detail[192];
             std::snprintf(detail, sizeof(detail), ": %s pixel (%u, %u) holds 0x%04x, expected 0x%04x (it held 0x%04x)", kept ? "a surviving" : x < ScissorWidth ? "a killed" : "an unscissored", x, y, stored[index], expected, before[index]);
             throw std::runtime_error(what + detail);
+        }
+    }
+}
+
+std::uint64_t CountedSamples() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "the test device has no command recorder to count samples");
+    recorder->CountSamples();
+    return recorder->SamplesTotal();
+}
+
+void CountedKill(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    auto before = Fill(block, 501u);
+    const auto start = CountedSamples();
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    const auto counted = CountedSamples() - start;
+    constexpr std::uint64_t surviving = std::uint64_t{ScissorWidth} * Height / 2u;
+    Require(counted == surviving, "a merge that kills under late tests without a depth test counted " + std::to_string(counted) + " samples, not the " + std::to_string(surviving) + " its kill leaves");
+    ExpectKilled(device, block, layout, before, Packed(rgba), 0xf000u, "a merge that kills under late tests while occlusion queries count samples");
+    Block depth(static_cast<std::size_t>(Width) * Height * 4u);
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(rgba), {0u, 0u, Triangle, depth.Address(), true, VK_COMPARE_OP_ALWAYS});
+    ReadBack(device, block);
+    before = Fill(block, 502u);
+    std::string refusal;
+    try {
+        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill, Triangle, depth.Address(), false, VK_COMPARE_OP_LESS_OR_EQUAL});
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("while occlusion queries count samples") != std::string::npos, "a merge that kills under late depth tests drew unsplit while occlusion queries count samples" + (refusal.empty() ? std::string() : ": " + refusal));
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba));
+    ExpectSurface(device, block, layout, before, Packed(rgba), 0xf000u, "a merged X write that kills nothing while occlusion queries count samples");
+}
+
+void CompressedTarget(AgcDriver::VulkanDevice& device, Block& block, Block& keys, const ColorTargetLayout& layout) {
+    struct Clear {
+        std::uint8_t key;
+        std::uint32_t word;
+    };
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    for (const auto& clear : {Clear{0x00u, 0x0000u}, Clear{0x40u, 0x000fu}, Clear{0x80u, 0xfff0u}, Clear{0xc0u, 0xffffu}, Clear{0xffu, 0x5555u}}) {
+        for (const auto& [mask, wordMask] : {std::pair{0x1u, 0xf000u}, std::pair{0x8u, 0x000fu}, std::pair{0x6u, 0x0ff0u}}) {
+            AgcDriver::Graphics::StorageTexture::FlushPending(block.Address(), block.bytes, nullptr, "test fill");
+            device.WaitIdle();
+            std::memset(block.data, 0x55, block.bytes);
+            std::memset(keys.data, clear.key, keys.bytes);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto color = DecodeTarget(block, &keys);
+            const auto merged = AgcDriver::Graphics::DecodeTextureResource(AgcDriver::Graphics::EncodeTextureResource(AgcDriver::Graphics::TargetMergeSurface(color)));
+            Require(color.dccAddress == keys.Address() && merged.dccAddress == color.dccAddress && merged.dccAlphaOnMsb == color.dccAlphaOnMsb && merged.dccPipeAligned == color.dccPipeAligned, "the merge descriptor of a compressed target lost its DCC keys");
+            DrawCase(device, color, mask, wordMask, Float32Export, Float32Program(rgba));
+            char what[112];
+            std::snprintf(what, sizeof(what), "a merged write with CB_TARGET_MASK 0x%x into DCC keys 0x%02x", mask, clear.key);
+            const std::vector<std::uint16_t> before(block.bytes / 2u, static_cast<std::uint16_t>(clear.word));
+            ExpectSurface(device, block, layout, before, Packed(rgba), wordMask, what);
+            std::vector<std::byte> stored(layout.Bytes() / 256u);
+            AgcDriver::GuestMemory::Read(keys.Address(), stored, 1);
+            Require(std::ranges::all_of(stored, [](std::byte key) { return key == std::byte{0xff}; }), std::string(what) + " left a clear code in its keys");
         }
     }
 }
@@ -525,8 +608,12 @@ int main() {
         }
         SameDrawOverdraw(*device, block, layout, color, 0.2f, 0.8f, 401u);
         SameDrawOverdraw(*device, block, layout, color, 0.8f, 0.2f, 402u);
+        ExtremeBlends(*device, block, layout, color);
         DepthRejection(*device, block, layout, color);
         CountedKill(*device, block, layout, color);
+        Block compressed(layout.Bytes());
+        Block keys(BlockBytes);
+        CompressedTarget(*device, compressed, keys, layout);
         std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge and a refused killing merge while samples are counted, into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 1u, Width, Height);
         return 0;
     } catch (const std::exception& error) {

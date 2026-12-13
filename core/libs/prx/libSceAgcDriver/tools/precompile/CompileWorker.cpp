@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Precompile/include/PipelineBinaries.hpp"
 #include "prx/libSceAgcDriver/Precompile/include/StoreWriter.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <chrono>
 #include <format>
@@ -99,7 +100,11 @@ ModuleEntry CompileModule(const WorkerSlice& slice, const ModuleIdentity& identi
                           bool pipelineCacheOnly, Heartbeat& heartbeat) {
     const std::string name = ModuleIdentityName(identity);
     ModuleEntry entry{identity, {}};
+    const bool baseOnly = std::getenv("APS5_PRECOMPILE_BASE_ONLY") != nullptr;
     for (const PipelineVariant& variant : ModuleVariants(shader)) {
+        if (baseOnly && variant.storePages) {
+            continue;
+        }
         const std::string subject =
                 std::format("module={} variant={}", name, VariantName(variant));
         heartbeat.Write(std::format("start {} words={} private={}", subject,

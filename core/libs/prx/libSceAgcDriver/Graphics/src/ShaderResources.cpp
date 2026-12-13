@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/AddressStoreTargets.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -9,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -2084,7 +2086,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // Unwritten pages need no comparison; partially resident textures compare only committed
             // pages. The compare goes through the flush hook: it waits for recorded work over the
             // surface (counted, and named for the [hooksync] line).
+            const auto refreshedOnGpu = [&] {
+                static const bool enabled = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr && std::getenv("APS5_NO_SNAPSHOT_IMPORT") == nullptr;
+                if (!enabled || depthCompare || layerRows || residentLevels || it->slabs.has_value() || *keys != DccKeys::Uncompressed || (it->bytes.empty() && bytes > SnapshotCompareBytes)) return false;
+                return Recorder::SnapshotWriteOverlaps(address, bytes) && !ExistingHostImportCopies(context, address, bytes).empty();
+            };
             const auto equalsCommitted = [&] {
+                if (refreshedOnGpu()) return false;
                 const bool digested = !it->slabs.has_value() && it->digests.size() == GuestMemory::DigestPages(address, bytes) && !it->digests.empty();
                 if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
                 if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
@@ -3070,6 +3078,61 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     return cachedTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare);
 }
 
+bool SampledRangePending(std::uint64_t address, std::size_t bytes) {
+    if (Recorder::SnapshotWriteOverlaps(address, bytes) || GuestWritesQueuedIn(address, bytes)) return true;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
+    if (StorageTexture::AnyPending() && StorageTexture::AnyPendingOverlaps(range)) return true;
+    if (!DepthPlanesStale()) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stale;
+    AppendStaleDepthPlanes(address, bytes, stale);
+    return !stale.empty();
+}
+
+std::vector<std::shared_ptr<Texture>> UnchangedSampledTextures(const Context& context, std::span<const SampledCompareRequest> requests) {
+    Require(!GuestMemory::GpuMutex().HeldByThisThread() || GuestMemory::GpuMutex().DepthOnThisThread() == 1u, "sampled textures are compared ahead with at most one hold of the GPU lock");
+    struct Job {
+        std::shared_ptr<Texture> texture;
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+        std::vector<std::uint64_t> digests;
+        bool equal = false;
+    };
+    std::vector<Job> jobs;
+    std::unordered_map<const Texture*, std::size_t> known;
+    std::vector<std::optional<std::size_t>> jobOf(requests.size());
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        auto& cache = Textures();
+        std::lock_guard lock(cache.mutex);
+        for (std::size_t index = 0; index < requests.size(); ++index) {
+            const auto& request = requests[index];
+            const auto address = request.resource->baseAddress;
+            if (request.resource->dccAddress != 0 || request.bytes == 0) continue;
+            const auto found = findTexture(cache, MakeTextureKey(context.device, request.words, ViewComponents(*request.resource), request.depthCompare));
+            if (found == cache.entries.end()) continue;
+            const auto& entry = *found;
+            if (entry.source != nullptr || entry.slabs.has_value() || entry.committed.has_value() || entry.untracked[0] != 0 || entry.keys != DccKeys::Uncompressed) continue;
+            if (entry.address != address || entry.surfaceBytes == 0 || entry.surfaceBytes > request.bytes || entry.digests.empty() || entry.digests.size() != GuestMemory::DigestPages(address, static_cast<std::size_t>(entry.surfaceBytes))) continue;
+            if (SampledRangePending(address, static_cast<std::size_t>(request.bytes))) continue;
+            const auto [slot, fresh] = known.try_emplace(entry.texture.get(), jobs.size());
+            if (fresh) jobs.push_back({entry.texture, address, static_cast<std::size_t>(entry.surfaceBytes), entry.digests, false});
+            jobOf[index] = slot->second;
+        }
+    }
+    for (auto& job : jobs) {
+        try {
+            job.equal = GuestMemory::EqualsCommittedDigestsUnsynced(job.address, job.bytes, job.digests);
+        } catch (const std::exception&) {
+            job.equal = false;
+        }
+    }
+    std::vector<std::shared_ptr<Texture>> unchanged(requests.size());
+    for (std::size_t index = 0; index < requests.size(); ++index) {
+        if (jobOf[index].has_value() && jobs[*jobOf[index]].equal) unchanged[index] = jobs[*jobOf[index]].texture;
+    }
+    return unchanged;
+}
+
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
     Require(first.size() == 8 && second.size() == 8, "sampled texture keys take eight descriptor words");
     const VkComponentMapping components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
@@ -3466,7 +3529,7 @@ bool UsesAddressTables(const CompiledShader& compute) {
 
 }
 
-ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
+ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, DeferredBuild mode) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
     Require(compute.stage == ShaderRecompiler::ShaderStage::Compute, "compute resources require a compute shader");
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
     // buffers need (a synchronous draw's use would not).
@@ -3483,15 +3546,19 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
         forgetDeferredInputs();
         return;
     }
-    // Address-based shaders pin and mirror registered memory in prepareAddressBindings (reconciling
-    // imports retires buffers to the recorder, refreshing mirrors waits for recorded work): that is
-    // device-lock work, so their whole build waits for Complete(). Without tables the call only
-    // checks the bindings.
-    lockedBuild = UsesAddressTables(compute);
+    static const bool unlockedAddresses = std::getenv("APS5_NO_UNLOCKED_ADDRESS_BUILDS") == nullptr;
+    const bool addressed = UsesAddressTables(compute);
+    lockedBuild = addressed && (mode == DeferredBuild::Locked || !unlockedAddresses || !guestMemory.AcquireCurrentSpace());
     if (lockedBuild) return;
+    if (mode == DeferredBuild::Early) guestMemory.DeferCopies();
     unlockedPrepare = true;
     prepareAddressBindings(shaders, snapshots);
     buildPrepare(shaders, nullptr, 0, 0, 0);
+    if (addressed) guestMemory.ParkSpace();
+}
+
+bool ShaderResources::ResumeAddresses() {
+    return guestMemory.ResumeSpace();
 }
 
 void ShaderResources::Complete() {
@@ -3501,6 +3568,7 @@ void ShaderResources::Complete() {
         prepareAddressBindings(shaders, deferredSnapshots);
         buildPrepare(shaders, nullptr, 0, 0, 0);
     }
+    Require(ResumeAddresses(), "the address space of a prepared build changed before its completion");
     buildComplete();
     forgetDeferredInputs();
 }
@@ -11600,27 +11668,37 @@ void ShaderResources::finishImageTables() {
     bda->SetImageTables(std::move(faults), std::move(ranges));
 }
 
+namespace {
+
+bool UploadsFromImport(const Context& context, std::uint64_t address, std::uint64_t guestBytes, std::uint64_t dccAddress) {
+    static const bool enabled = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr && std::getenv("APS5_NO_SAMPLED_IMPORT_PRESYNC") == nullptr;
+    const auto bytes = static_cast<std::size_t>(guestBytes);
+    return enabled && dccAddress == 0 && context.detiler != nullptr && HostImportCovers(context, address, bytes) && !DepthSurfaceAt(address) && !AnyShadowedOverlaps(address, bytes);
+}
+
+}
+
 std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
     std::vector<PresyncSurface> surfaces;
     // A surface's lookup reads guest memory on the CPU unless it is served GPU-direct from a host
     // import: a storage image of imported memory uploads and refreshes from the import, and a
     // sampled texture of one views that image (SampledFromStorageEligible), so neither waits for
     // the producer.
-    const auto consider = [&](std::uint32_t format, std::uint64_t address, std::uint64_t guestBytes, bool sampled) {
-        const bool gpuDirect = sampled ? SampledFromStorageEligible(context, format, address, guestBytes) : HostImportCovers(context, address, static_cast<std::size_t>(guestBytes));
+    const auto consider = [&](std::uint32_t format, std::uint64_t address, std::uint64_t guestBytes, std::uint64_t dccAddress, bool sampled) {
+        const bool gpuDirect = sampled ? SampledFromStorageEligible(context, format, address, guestBytes) || UploadsFromImport(context, address, guestBytes, dccAddress) : HostImportCovers(context, address, static_cast<std::size_t>(guestBytes));
         if (!gpuDirect) surfaces.push_back({address, guestBytes, false});
     };
     const auto considerResource = [&](const GuestTextureResource& resource, std::uint64_t guestBytes, bool sampled) {
-        const bool gpuDirect = sampled ? SampledFromStorageEligible(context, resource, guestBytes) : HostImportCovers(context, resource.baseAddress, static_cast<std::size_t>(guestBytes)) || StorageSegmentsServe(context, resource, guestBytes);
+        const bool gpuDirect = sampled ? SampledFromStorageEligible(context, resource, guestBytes) || UploadsFromImport(context, resource.baseAddress, guestBytes, resource.dccAddress) : HostImportCovers(context, resource.baseAddress, static_cast<std::size_t>(guestBytes)) || StorageSegmentsServe(context, resource, guestBytes);
         if (!gpuDirect) surfaces.push_back({resource.baseAddress, guestBytes, false});
     };
     const auto considerImage = [&](const StorageTexture& image, std::uint64_t address, std::uint64_t guestBytes) {
         if (!HostImportCovers(context, address, static_cast<std::size_t>(guestBytes)) && !StorageSegmentsServe(context, image)) surfaces.push_back({address, guestBytes, false});
     };
     static const bool keyRanges = std::getenv("APS5_NO_DCC_PRESYNC") == nullptr;
-    const auto considerKeys = [&](std::uint64_t dccAddress, std::uint64_t guestBytes) {
+    const auto considerKeys = [&](std::uint64_t address, std::uint64_t dccAddress, std::uint64_t guestBytes) {
         const auto keyBytes = DccKeyBytes(guestBytes);
-        if (keyRanges && dccAddress != 0 && keyBytes != 0) surfaces.push_back({dccAddress, keyBytes, true});
+        if (keyRanges && dccAddress != 0 && keyBytes != 0 && !DepthHtileAt(address, dccAddress)) surfaces.push_back({dccAddress, keyBytes, true});
     };
     if (completed) {
         // A cached object (the resource cache): Revalidate repeats the lookups of the objects the
@@ -11635,15 +11713,15 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
             if (std::strcmp(range.kind, "texture") == 0 && textureIndex < textures.size()) {
                 const auto& texture = textures[textureIndex++];
                 if (texture->ViewsStorageImage()) considerImage(*texture->SharedStorageSource(), range.address, range.bytes);
-                else consider(range.format, range.address, range.bytes, true);
-                considerKeys(range.dccAddress, range.bytes);
+                else consider(range.format, range.address, range.bytes, range.dccAddress, true);
+                considerKeys(range.address, range.dccAddress, range.bytes);
             }
         }
         for (std::size_t index = 0; index < storageTextures.size(); ++index) {
             if (storageTextures[index] == nullptr || (index != 0 && storageTextures[index] == storageTextures[index - 1])) continue;
             const auto& image = *storageTextures[index];
             considerImage(image, image.Descriptor().baseAddress, image.GuestBytes());
-            considerKeys(image.Descriptor().dccAddress, image.GuestBytes());
+            considerKeys(image.Descriptor().baseAddress, image.Descriptor().dccAddress, image.GuestBytes());
         }
         return surfaces;
     }
@@ -11651,18 +11729,18 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
         for (const auto& record : imageRecords) {
             if (!record.decoded) continue;
             considerResource(record.resource, record.guestBytes, record.sampled);
-            considerKeys(record.resource.dccAddress, record.guestBytes);
+            considerKeys(record.resource.baseAddress, record.resource.dccAddress, record.guestBytes);
         }
-        return surfaces;
+        if (!usesBda) return surfaces;
     }
     // Stage A has not run (an address-based build, or the pass is off): decoded from the shader.
     if (deferredCompute.program == nullptr) return surfaces;
-    forEachImageElement(*deferredCompute.program, [&](const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t, std::span<const std::uint32_t> words) {
+    if (imageRecords.empty()) forEachImageElement(*deferredCompute.program, [&](const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t, std::span<const std::uint32_t> words) {
         if (IsNullTextureResource(words)) return;
         const auto resource = DecodeTextureResource(words);
         const auto guestBytes = SurfaceGuestBytes(resource);
         considerResource(resource, guestBytes, binding.kind == ShaderRecompiler::DescriptorKind::SampledImage);
-        considerKeys(resource.dccAddress, guestBytes);
+        considerKeys(resource.baseAddress, resource.dccAddress, guestBytes);
     });
     for (const auto& binding : deferredCompute.program->bindings) {
         if (binding.role != ShaderRecompiler::DescriptorRole::ImageTable) continue;
@@ -11671,7 +11749,7 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
                 const auto resource = DecodeTextureResource(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 8u, 8u));
                 const auto guestBytes = SurfaceGuestBytes(resource);
                 considerResource(resource, guestBytes, true);
-                considerKeys(resource.dccAddress, guestBytes);
+                considerKeys(resource.baseAddress, resource.dccAddress, guestBytes);
             } catch (const std::runtime_error&) {
             }
         }
@@ -11977,11 +12055,12 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         result->snapshots.push_back(std::move(snapshot));
     };
-    const auto toldInData = [&](const MovedBuffer& entry, std::size_t data) {
+    const auto readjusted = [&](const MovedBuffer& entry) {
         const auto& element = allocations[entry.allocation];
-        return entry.inPlace != VK_NULL_HANDLE && element.pushByte < 0 && element.dataAllocation == static_cast<std::int64_t>(data);
+        return entry.inPlace != VK_NULL_HANDLE && element.pushByte < 0 && entry.adjustment != element.adjustment;
     };
-    const bool inPlaceData = std::any_of(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.inPlace != VK_NULL_HANDLE && allocations[entry.allocation].pushByte < 0; });
+    const auto toldInData = [&](const MovedBuffer& entry, std::size_t data) { return readjusted(entry) && allocations[entry.allocation].dataAllocation == static_cast<std::int64_t>(data); };
+    const bool inPlaceData = std::any_of(moved.begin(), moved.end(), readjusted);
     for (std::size_t index = 0; index < allocations.size(); ++index) {
         const auto& item = allocations[index];
         const auto override = std::find_if(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.allocation == index; });
@@ -12274,7 +12353,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
     return reads;
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings, std::shared_ptr<const AddressRangeList> storeTargets) {
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -12309,8 +12388,13 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bind
     if (bda) bda->RecordStorePageGather(recorder);
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
+    const Recorder::QueueWrites written(recorder, GuestMemory::CurrentPacket().queue);
     recorder.NotePendingWrites(guestMemory.Writes());
-    if (usesBda && !bdaReadOnly) {
+    if (storeTargets != nullptr) {
+        recorder.NotePendingReach(*storeTargets);
+        if (VerifyAddressStoreTargets() && std::ranges::find(verifiedTargets, storeTargets) == verifiedTargets.end()) verifiedTargets.push_back(std::move(storeTargets));
+    } else if (usesBda && !bdaReadOnly) {
+        storesUnbounded = true;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
@@ -12344,7 +12428,9 @@ void ShaderResources::WriteBackBuffers() {
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
         }
-        guestMemory.NoteAddressStores(bda->TakeWrittenPages());
+        auto writtenPages = bda->TakeWrittenPages();
+        if (!storesUnbounded && !verifiedTargets.empty()) RequireStoresInTargets(writtenPages, verifiedTargets);
+        guestMemory.NoteAddressStores(std::move(writtenPages));
         guestMemory.NoteStorePages(bda->TakeStorePages());
     }
     if (!SkipWriteBack()) guestMemory.WriteBack();

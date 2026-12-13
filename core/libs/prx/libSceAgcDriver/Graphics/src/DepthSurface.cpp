@@ -3837,6 +3837,9 @@ std::mutex& htileReadsMutex() {
 struct HtileRead {
     std::size_t bytes = 0;
     std::uint64_t generation = 0;
+    bool stencil = false;
+    std::uint64_t pendingNote = 0;
+    std::uint64_t recorderId = 0;
 };
 
 std::map<std::uint64_t, HtileRead>& htileReads() {
@@ -3891,40 +3894,6 @@ bool RoutesToNativeDepthOwner(const DepthTarget& target) {
     return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && target.htileAddress < range.address + range.bytes && range.address < target.htileAddress + bytes; });
 }
 
-std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
-    auto writes = recorder.PendingWritesOver(address, bytes);
-    std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{address, address + bytes}};
-    std::optional<std::uint32_t> landed;
-    for (const auto& write : writes) {
-        if (unwritten.empty()) break;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
-        bool covered = false;
-        for (const auto& [from, to] : unwritten) {
-            if (write.end <= from || to <= write.begin) {
-                rest.emplace_back(from, to);
-                continue;
-            }
-            covered = true;
-            if (from < write.begin) rest.emplace_back(from, write.begin);
-            if (write.end < to) rest.emplace_back(write.end, to);
-        }
-        unwritten = std::move(rest);
-        if (!covered) continue;
-        if (write.word < 0 || (landed.has_value() && *landed != static_cast<std::uint32_t>(write.word))) return std::nullopt;
-        landed = static_cast<std::uint32_t>(write.word);
-    }
-    if (!landed.has_value()) return std::nullopt;
-    for (const auto& [from, to] : unwritten) {
-        if (from % 4u != 0 || to % 4u != 0) return std::nullopt;
-        const auto* words = reinterpret_cast<const volatile std::uint32_t*>(from);
-        for (std::uint64_t index = 0; index < (to - from) / 4u; ++index) {
-            if (words[index] != *landed) return std::nullopt;
-        }
-    }
-    return landed;
-}
-
 struct HtileMaskWrite {
     HtileMaskClear clear;
     std::uint64_t note;
@@ -3942,16 +3911,19 @@ std::vector<HtileMaskWrite>& htileMasks() {
     return *masks;
 }
 
-std::optional<std::pair<VkImageAspectFlags, std::uint32_t>> htileAfterMaskClear(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
+std::optional<HtileMaskClear> newestMaskWrite(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
     const auto newest = recorder.NewestWriteNote(target.htileAddress, bytes);
     if (newest == 0) return std::nullopt;
-    std::optional<HtileMaskClear> clear;
-    {
-        std::lock_guard lock(htileMasksMutex());
-        for (const auto& write : htileMasks()) {
-            if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= target.htileAddress && write.clear.address + write.clear.bytes >= target.htileAddress + bytes) clear = write.clear;
-        }
+    std::optional<HtileMaskClear> found;
+    std::lock_guard lock(htileMasksMutex());
+    for (const auto& write : htileMasks()) {
+        if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= target.htileAddress && write.clear.address + write.clear.bytes >= target.htileAddress + bytes) found = write.clear;
     }
+    return found;
+}
+
+std::optional<std::pair<VkImageAspectFlags, std::uint32_t>> htileAfterMaskClear(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
+    const auto clear = newestMaskWrite(recorder, target, bytes);
     if (!clear.has_value() || (clear->mask & 0xfu) != 0 || (clear->value & 0xfu) != 0) return std::nullopt;
     if (target.firstSlice != 0 && clear->mask != 0) return std::nullopt;
     if (!target.htileStencil) return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT, 0xfffc000fu};
@@ -4011,6 +3983,12 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     auto* recorder = RecorderFor(context);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, bytes);
     const auto untracked = !pending && collected == 0 ? untrackedHtileStamp(recorder, target.htileAddress, bytes) : std::nullopt;
+    if (pending && !target.htileStencil) {
+        std::lock_guard lock(htileReadsMutex());
+        const auto found = htileReads().find(target.htileAddress);
+        if (found != htileReads().end() && found->second.bytes == bytes && !found->second.stencil && found->second.pendingNote != 0 && found->second.recorderId == recorder->Id() && found->second.generation != 0 &&
+            recorder->NewestWriteNote(target.htileAddress, bytes) == found->second.pendingNote && GuestMemory::UnchangedSince(target.htileAddress, bytes, found->second.generation)) return 0;
+    }
     if (!pending) {
         std::lock_guard lock(htileReadsMutex());
         const auto found = htileReads().find(target.htileAddress);
@@ -4023,24 +4001,28 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
         std::lock_guard gpu(GuestMemory::GpuMutex());
-        if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
+        if (const auto landed = recorder->WordAfterPendingFills(target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & HtileFillClears(*landed, target.htileStencil);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, collected};
+                htileReads()[target.htileAddress] = {bytes, collected, target.htileStencil};
                 return 0;
             }
             if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
-                htileReads()[target.htileAddress] = {bytes, generation};
+                htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil};
                 return cleared;
             }
         } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
-            htileReads()[target.htileAddress] = {bytes, generation};
+            htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil};
             return known->first;
+        } else if (const auto write = newestMaskWrite(*recorder, target, bytes); write.has_value() && write->KeepsPlanes(target.htileStencil)) {
+            std::lock_guard lock(htileReadsMutex());
+            htileReads()[target.htileAddress] = {bytes, collected, target.htileStencil};
+            return 0;
         }
     }
     std::vector<std::uint32_t> words(bytes / 4u);
@@ -4054,7 +4036,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
         generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
     }
     std::lock_guard lock(htileReadsMutex());
-    htileReads()[target.htileAddress] = {bytes, generation};
+    htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil};
     if (cleared == 0 && untracked) untrackedHtileScans()[target.htileAddress] = {bytes, target.htileStencil, *untracked};
     else untrackedHtileScans().erase(target.htileAddress);
     return cleared;
@@ -4137,23 +4119,6 @@ void noteUnmappedPlane(std::uint64_t begin, std::uint64_t end) {
 
 bool unmappedSince(std::uint64_t begin, std::uint64_t end, std::uint64_t mark) {
     auto& unmapped = unmappedPlanes();
-std::vector<bool> aliasWrittenUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t generation) {
-    std::vector<bool> units(count, false);
-    if (unitBytes == 0) return units;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    GuestMemory::AliasWrittenRanges(plane, static_cast<std::size_t>(planeBytes), generation, ranges);
-    for (const auto& [begin, end] : ranges) {
-        for (auto unit = (begin - plane) / unitBytes; unit <= (end - 1 - plane) / unitBytes && unit < count; ++unit) units[static_cast<std::size_t>(unit)] = true;
-    }
-    return units;
-}
-
-bool aliasWritten(std::uint64_t begin, std::size_t bytes, std::uint64_t generation) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    GuestMemory::AliasWrittenRanges(begin, bytes, generation, ranges);
-    return !ranges.empty();
-}
-
     std::lock_guard lock(unmapped.mutex);
     return std::any_of(unmapped.ranges.begin(), unmapped.ranges.end(), [&](const auto& range) { return range.serial > mark && range.begin < end && begin < range.end; });
 }
@@ -4170,6 +4135,23 @@ std::vector<bool> unmappedUnits(std::uint64_t plane, std::uint64_t planeBytes, s
         for (auto unit = first; unit <= last && unit < count; ++unit) units[static_cast<std::size_t>(unit)] = true;
     }
     return units;
+}
+
+std::vector<bool> aliasWrittenUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t generation) {
+    std::vector<bool> units(count, false);
+    if (unitBytes == 0) return units;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(plane, static_cast<std::size_t>(planeBytes), generation, ranges);
+    for (const auto& [begin, end] : ranges) {
+        for (auto unit = (begin - plane) / unitBytes; unit <= (end - 1 - plane) / unitBytes && unit < count; ++unit) units[static_cast<std::size_t>(unit)] = true;
+    }
+    return units;
+}
+
+bool aliasWritten(std::uint64_t begin, std::size_t bytes, std::uint64_t generation) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(begin, bytes, generation, ranges);
+    return !ranges.empty();
 }
 
 void pruneUnmappedPlanes(const std::vector<UnmappedPlane>& marked) {
@@ -4274,7 +4256,6 @@ void retire(DepthSurface& surface) {
     const auto plane = stalePlaneRange(surface);
     if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return other->AnyStale() && stalePlaneRange(*other) == plane; })) return;
     auto& planes = stalePlanes();
-    const auto aliased = aliasWrittenUnits(surface.target.address, planeBytes, surface.unitBytes, surface.staleUnits.size(), surface.depthWrittenAt);
     std::lock_guard lock(planes.mutex);
     std::erase(planes.ranges, plane);
     publishStaleHull(planes);
@@ -4293,6 +4274,7 @@ void retireStoringStale(DepthSurface& surface) {
     const auto written = surface.WrittenUnits(resource, generation);
     const auto removed = unmappedUnits(surface.target.address, planeBytes, surface.unitBytes, surface.staleUnits.size(), surface.depthMark);
     const auto reused = surface.ChangedBackingUnits();
+    const auto aliased = aliasWrittenUnits(surface.target.address, planeBytes, surface.unitBytes, surface.staleUnits.size(), surface.depthWrittenAt);
     auto units = surface.staleUnits;
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
         if ((unit < written.size() && written[unit]) || removed[unit] || aliased[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
@@ -4628,7 +4610,7 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
         auto* recorder = RecorderFor(context);
         const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
         if (recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, bytes)) {
-            const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes);
+            const auto landed = recorder->WordAfterPendingFills(target.htileAddress, bytes);
             if (landed.has_value() ? (aspects & HtileFillClears(*landed, target.htileStencil)) != 0u : htileAfterMaskClear(*recorder, target, bytes).has_value()) return "a pending HTILE clear";
         } else if (!nativeOwner) {
             const std::span words(reinterpret_cast<const std::uint32_t*>(target.htileAddress), bytes / 4u);
@@ -4943,10 +4925,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
             }
             if (surface->stencilStale) {
                 remaining.push_back(staleStencilRange(*surface));
-                if (const auto aliased = aliasWrittenUnits(plane, planeBytes, surface->unitBytes, surface->staleUnits.size(), surface->depthWrittenAt); anyUnit(aliased)) {
-                    surface->ClearStale(aliased);
-                    if (!surface->AnyStale()) continue;
-                }
                 marked.push_back({remaining.back().first, remaining.back().second, surface->stencilMark});
             }
             if (!surface->AnyStale()) continue;
@@ -4963,6 +4941,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] depth plane 0x%llx+0x%llx was unmapped with GPU results pending; they are dropped\n", static_cast<unsigned long long>(plane), static_cast<unsigned long long>(planeBytes));
                     if (uncommitted) surface->ClearStale();
                     else surface->ClearStale(removed);
+                    if (!surface->AnyStale()) continue;
+                }
+                if (const auto aliased = aliasWrittenUnits(plane, planeBytes, surface->unitBytes, surface->staleUnits.size(), surface->depthWrittenAt); anyUnit(aliased)) {
+                    surface->ClearStale(aliased);
                     if (!surface->AnyStale()) continue;
                 }
                 const auto reused = surface->ChangedBackingUnits();
@@ -5028,7 +5010,7 @@ std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::s
     return userData[2] | (static_cast<std::uint64_t>(userData[3]) << 32u);
 }
 
-std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
+std::optional<HtileMaskClear> MatchHtileBufferMaskWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
     static constexpr std::array<std::uint32_t, 16> kernel{0xd7460004u, 0x04010c0cu, 0xe00c2000u, 0x80000004u, 0xbf8c3f70u, 0xd7710000u, 0x00120008u, 0xd7710001u, 0x00160209u, 0xd7710002u, 0x001a040au, 0xd7710003u, 0x001e060bu, 0xe01c2000u, 0x80000004u, 0xbf810000u};
     if (userData.size() != 12u || packet.size() < 5u || indirectArguments != 0u) return std::nullopt;
     if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
@@ -5037,7 +5019,6 @@ std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uin
     for (std::size_t word = 1; word < 4; ++word) {
         if (userData[4 + word] != userData[4] || userData[8 + word] != userData[8]) return std::nullopt;
     }
-    if ((userData[8] & 0xfu) != 0u || (userData[4] & 0xfu) != 0u) return std::nullopt;
     const auto stride = (userData[1] >> 16u) & 0x3fffu;
     const bool swizzled = ((userData[1] >> 31u) & 1u) != 0u;
     const bool addTid = ((userData[3] >> 23u) & 1u) != 0u;
@@ -5050,6 +5031,58 @@ std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uin
     const auto records = std::min<std::uint64_t>(threads, userData[2]);
     if (address == 0u || (address & 15u) != 0u || records == 0u || records > 0x400000u) return std::nullopt;
     return HtileMaskClear{address, static_cast<std::size_t>(records * 16u), userData[8], userData[4]};
+}
+
+std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
+    const auto write = MatchHtileBufferMaskWrite(code, userData, compute, packet, indirectArguments);
+    return write.has_value() && write->ClearsDepth() ? write : std::nullopt;
+}
+
+std::optional<HtileClearedTileWrite> MatchHtileClearedTileWrite(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
+    static constexpr std::array<std::uint32_t, 40> kernel{
+        0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x3608048fu, 0x360a068fu,
+        0x360c028fu, 0x360e008fu, 0x7d8408f9u, 0x06868680u, 0x7d840af9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+        0x7d840e80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0x020808f9u,
+        0x86060600u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+        0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
+    if (userData.size() != 5u || packet.size() < 5u || indirectArguments != 0u) return std::nullopt;
+    if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
+    if (compute.numThreads != std::array<std::uint32_t, 3>{32u, 1u, 1u} || !compute.groupIdEnable[0] || compute.threadIdComponentCount == 0u || compute.threadIdComponentCount > 3u) return std::nullopt;
+    if (packet[1] == 0u || packet[2] != 1u || packet[3] != 1u || (packet[4] & 0x3u) != 0x1u) return std::nullopt;
+    const auto stride = (userData[1] >> 16u) & 0x3fffu;
+    const bool swizzled = ((userData[1] >> 31u) & 1u) != 0u;
+    const bool addTid = ((userData[3] >> 23u) & 1u) != 0u;
+    const auto type = userData[3] >> 30u;
+    if (stride != 16u || swizzled || addTid || type != 0u) return std::nullopt;
+    const auto address = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xffffu) << 32u);
+    if (address == 0u || (address & 3u) != 0u || userData[2] == 0u || userData[2] > 0x400000u) return std::nullopt;
+    return HtileClearedTileWrite{address, static_cast<std::size_t>(userData[2]) * 16u, userData[4]};
+}
+
+std::vector<std::pair<std::uint64_t, std::size_t>> UnclearedDepthHtile(const Context& context, const HtileClearedTileWrite& write) {
+    static const bool enabled = std::getenv("APS5_NO_KEPT_HTILE_READS") == nullptr;
+    std::vector<std::pair<std::uint64_t, std::size_t>> known;
+    const auto* recorder = RecorderFor(context);
+    if (!enabled || recorder == nullptr) return known;
+    const auto end = write.address + write.bytes;
+    std::lock_guard lock(htileReadsMutex());
+    for (const auto& [address, read] : htileReads()) {
+        if (address >= end || write.address >= address + read.bytes || read.stencil || read.generation == 0) continue;
+        GuestMemory::CollectWrites(address, read.bytes);
+        if (recorder->PendingWriteOverlaps(address, read.bytes) && (read.recorderId != recorder->Id() || read.pendingNote == 0 || recorder->NewestWriteNote(address, read.bytes) != read.pendingNote)) continue;
+        if (GuestMemory::UnchangedSince(address, read.bytes, read.generation)) known.emplace_back(address, read.bytes);
+    }
+    return known;
+}
+
+void KeepUnclearedDepthHtile(const Context& context, std::span<const std::pair<std::uint64_t, std::size_t>> ranges) {
+    const auto* recorder = RecorderFor(context);
+    if (recorder == nullptr) return;
+    for (const auto& [address, bytes] : ranges) {
+        const auto generation = GuestMemory::CollectWrites(address, bytes);
+        std::lock_guard lock(htileReadsMutex());
+        htileReads()[address] = {bytes, generation, false, recorder->NewestWriteNote(address, bytes), recorder->Id()};
+    }
 }
 
 std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
@@ -5840,6 +5873,12 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
 bool DepthSurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
     return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address); });
+}
+
+bool DepthHtileAt(std::uint64_t address, std::uint64_t metadata) {
+    if (metadata == 0) return false;
+    std::lock_guard lock(surfacesMutex());
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->active->load(std::memory_order_acquire) && !surface->retired && surface->target.address == address && surface->target.htileAddress == metadata; });
 }
 
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes) {

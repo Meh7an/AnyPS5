@@ -42,6 +42,8 @@
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <filesystem>
+#include <optional>
+#include <random>
 #include <set>
 #include <array>
 #include <cstddef>
@@ -5284,6 +5286,335 @@ void verifySharedImageTableResolution() {
     }
 }
 
+std::vector<ShaderRecompiler::BindlessImageAbi::TableRegistration> bindlessTablesByRecord(const ShaderRecompiler::ShaderInfo& info, const ShaderRecompiler::ResourceSnapshot& snapshot) {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    namespace Bindless = BindlessImageAbi;
+    const auto& columns = snapshot.tables.tables;
+    const auto readable = [&](const ImageTableColumnSnapshot& column, std::uint32_t key, std::uint32_t dwords) -> const DescriptorValue* {
+        const auto code = column.codes[key];
+        if ((code & Abi::PoisonFlag) != 0u || code >= column.words.size()) return nullptr;
+        const auto mask = static_cast<std::uint8_t>((1u << dwords) - 1u);
+        return (column.words[code].availableDwordMask & mask) == mask ? &column.words[code] : nullptr;
+    };
+    const auto address = [](const ImageTableColumnSnapshot& column, std::uint32_t key) -> std::optional<std::uint64_t> {
+        if (column.indirect) return key < column.addresses.size() && column.addresses[key] != 0u ? std::optional<std::uint64_t>(column.addresses[key]) : std::nullopt;
+        const std::uint32_t offset = column.addend + key * column.stride;
+        if (column.pointer) {
+            const auto found = Abi::ScalarAddressDword(column.base, offset, column.offset);
+            return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
+        }
+        const auto first = Abi::ScalarBufferDword(offset, column.offset, column.size);
+        if (!first.has_value()) return std::nullopt;
+        for (std::uint32_t dword = 1u; dword < column.dwords; ++dword) {
+            const auto next = Abi::ScalarBufferDword(offset, column.offset + dword * 4u, column.size);
+            if (!next.has_value() || *next != *first + dword * 4u) return std::nullopt;
+        }
+        return column.base + *first;
+    };
+    std::map<std::uint32_t, std::set<Bindless::TableUse>> uses;
+    for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+        if (!ResourceMaterializer::BindlessImage(info, IrShaderStage::Compute, resource)) continue;
+        const auto& image = info.images[resource];
+        if (image.table >= columns.size() || columns[image.table].fault != 0u) continue;
+        const auto id = ResourceMaterializer::BindlessInterfaceId(image, info.runtimeImageModes[resource]);
+        auto& tableUses = uses[image.table];
+        for (const auto& pair : info.sampledPairs) {
+            if (pair.image != resource) continue;
+            const auto& sampler = info.samplers.at(pair.sampler);
+            if (sampler.table == NoTable) {
+                Bindless::TableUse use{id, Bindless::DirectSamplerClass, {}};
+                std::copy_n(snapshot.samplers.at(pair.sampler).dwords.begin(), use.sampler.size(), use.sampler.begin());
+                tableUses.insert(use);
+                continue;
+            }
+            if (sampler.table >= columns.size() || columns[sampler.table].fault != 0u) continue;
+            for (std::uint32_t key = 0; key < columns[sampler.table].codes.size(); ++key) {
+                const auto* words = readable(columns[sampler.table], key, Bindless::Table::SamplerWords);
+                if (words == nullptr) continue;
+                Bindless::TableUse use{id, Bindless::TableSamplerClass, {}};
+                std::copy_n(words->dwords.begin(), use.sampler.size(), use.sampler.begin());
+                tableUses.insert(use);
+            }
+            if (!columns[sampler.table].pointerKeyed) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
+        }
+        if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+    }
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    for (const auto& [table, tableUses] : uses) {
+        const auto& column = columns[table];
+        if (tableUses.empty() || column.dwords == 0u || column.dwords > Bindless::Table::DescriptorWords) continue;
+        const bool linear = !column.indirect && column.stride >= column.dwords * 4u && column.stride % 4u == 0u;
+        const auto stride = linear ? column.stride : Bindless::Table::DescriptorWords * 4u;
+        std::uint64_t first = 0;
+        std::uint32_t count = 0;
+        const auto flush = [&] {
+            if (count != 0u) runs[{first, count, stride, column.dwords}].insert(tableUses.begin(), tableUses.end());
+            count = 0;
+        };
+        for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
+            const auto at = readable(column, key, column.dwords) != nullptr ? address(column, key) : std::nullopt;
+            if (!at.has_value()) {
+                flush();
+                continue;
+            }
+            if (count != 0u && *at == first + static_cast<std::uint64_t>(count) * stride) {
+                ++count;
+                continue;
+            }
+            flush();
+            first = *at;
+            count = 1;
+        }
+        flush();
+    }
+    std::vector<Bindless::TableRegistration> out;
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    return out;
+}
+
+void verifyBindlessColumnReuse() {
+    using namespace ShaderRecompiler;
+    const bool reuse = std::getenv("APS5_NO_BINDLESS_COLUMN_REUSE") == nullptr;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    image.read = true;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    for (const auto table : {0u, 0u, 1u, 2u}) {
+        image.table = table;
+        info.images.push_back(image);
+        image.sampledOnly = true;
+    }
+    info.images[1].numericClass = IrTextureNumericClass::Float;
+    for (const auto& resource : info.images) info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    info.samplers.resize(3u);
+    info.samplers[1].table = 3u;
+    info.samplers[2].table = 4u;
+    info.sampledPairs = {{0u, 0u}, {0u, 1u}, {1u, 1u}, {2u, 1u}, {2u, 2u}, {3u, 2u}};
+    std::mt19937 random(1031u);
+    const auto pick = [&](std::uint32_t bound) { return static_cast<std::uint32_t>(random() % bound); };
+    const auto words = [&](std::uint32_t distinct, std::uint32_t dwords) {
+        std::vector<DescriptorValue> values(distinct);
+        for (auto& value : values) {
+            value.dwordCount = dwords;
+            value.availableDwordMask = pick(8u) == 0u ? static_cast<std::uint8_t>(pick(256u)) : static_cast<std::uint8_t>((1u << dwords) - 1u);
+            for (std::uint32_t dword = 0; dword < dwords; ++dword) value.dwords[dword] = pick(4u);
+        }
+        return values;
+    };
+    const auto codes = [&](std::uint32_t keys, std::uint32_t distinct) {
+        std::vector<std::uint32_t> values(keys);
+        for (auto& value : values) value = pick(12u) == 0u ? ImageTableAbi::PoisonFlag | pick(4u) : pick(distinct + 1u);
+        return values;
+    };
+    const auto column = [&](std::uint32_t dwords) {
+        ImageTableColumnSnapshot out;
+        const auto keys = 1u + pick(400u);
+        const auto distinct = 1u + pick(48u);
+        out.codes = SharedValues<std::uint32_t>(codes(keys, distinct));
+        out.words = SharedValues<DescriptorValue>(words(distinct, dwords));
+        out.base = 0x200000000ull + pick(16u) * 0x10000ull;
+        out.dwords = dwords;
+        out.stride = std::array{32u, 48u, 64u, 36u}[pick(4u)];
+        out.offset = pick(2u) * 16u;
+        out.addend = pick(3u) * 32u;
+        out.size = pick(4u) == 0u ? keys * 16u : (keys + 8u) * out.stride;
+        out.records = keys;
+        out.keys = keys;
+        if (const auto kind = pick(4u); kind == 0u) {
+            out.pointer = true;
+        } else if (kind == 1u) {
+            out.indirect = true;
+            out.addresses.resize(keys);
+            std::uint64_t at = 0x300000000ull;
+            for (auto& value : out.addresses) {
+                value = pick(10u) == 0u ? 0u : at;
+                at += pick(6u) == 0u ? 64u : 32u;
+            }
+        }
+        return out;
+    };
+    const auto reuses = [] { return ResourceMaterializer::TableReuse(); };
+    const auto tables = [&](const ResourceSnapshot& snapshot) { return ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot); };
+    std::size_t registrations = 0;
+    for (unsigned round = 0; round < 200u; ++round) {
+        ResourceSnapshot snapshot;
+        snapshot.samplers.resize(3u);
+        for (auto& value : snapshot.samplers) value = {{pick(4u), pick(4u), 0u, 0u}, 4u};
+        for (const auto dwords : {8u, 8u, 8u, 4u, 4u}) snapshot.tables.tables.push_back(column(dwords));
+        if (pick(5u) == 0u) snapshot.tables.tables[1] = snapshot.tables.tables[0];
+        if (pick(9u) == 0u) snapshot.tables.tables[2].fault = 1u;
+        snapshot.tables.tables[3].pointerKeyed = pick(2u) == 0u;
+        const auto expected = bindlessTablesByRecord(info, snapshot);
+        registrations += expected.size();
+        const auto fresh = reuses();
+        require(tables(snapshot) == expected, "bindless column reuse: the registrations differ from reading every record");
+        const auto built = reuses();
+        require(tables(snapshot) == expected, "bindless column reuse: the registrations of an unchanged snapshot differ");
+        const auto again = reuses();
+        const auto used = built.bindlessColumns - fresh.bindlessColumns + built.bindlessColumnsShared - fresh.bindlessColumnsShared;
+        require(used >= 3u, "bindless column reuse: too few columns were read");
+        require(reuse ? again.bindlessColumns == built.bindlessColumns && again.bindlessColumnsShared - built.bindlessColumnsShared == used : again.bindlessColumns - built.bindlessColumns == used && again.bindlessColumnsShared == built.bindlessColumnsShared, "bindless column reuse: an unchanged snapshot did not share exactly its columns");
+        auto& first = snapshot.tables.tables[0];
+        if (first.indirect) {
+            first.addresses.front() ^= 0x1000u;
+        } else {
+            first.base += 0x1000u;
+        }
+        require(tables(snapshot) == bindlessTablesByRecord(info, snapshot), "bindless column reuse: a column moved to another address kept its old records");
+        auto swapped = snapshot.tables.tables[3].words.Copy();
+        for (auto& value : swapped) value.dwords[1] ^= 2u;
+        snapshot.tables.tables[3].words = SharedValues<DescriptorValue>(std::move(swapped));
+        auto masks = snapshot.tables.tables[1].words.Copy();
+        for (auto& value : masks) value.availableDwordMask ^= 1u;
+        snapshot.tables.tables[1].words = SharedValues<DescriptorValue>(std::move(masks));
+        require(tables(snapshot) == bindlessTablesByRecord(info, snapshot), "bindless column reuse: a rewritten column kept its old records");
+    }
+    require(registrations > 1000u, "bindless column reuse: the snapshots registered too few tables");
+    std::cout << "bindless column reuse tests passed\n";
+}
+
+void verifyHeapTableShapes() {
+    using namespace ShaderRecompiler;
+    const bool shapes = std::getenv("APS5_READ_HEAP_IMAGE_TABLES") == nullptr;
+    constexpr std::size_t PageWords = 1024u;
+    constexpr std::size_t TableWords = 64u * PageWords;
+    struct Memory {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t holeBegin = 0;
+        std::uint64_t holeEnd = 0;
+        std::uint64_t reads = 0;
+    };
+    std::vector<std::uint32_t> storage(TableWords + 2u * PageWords);
+    auto* const table = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 4095u) & ~std::uintptr_t{4095});
+    std::vector<std::uint32_t> samplerTable(64u);
+    std::mt19937 random(4177u);
+    const auto pick = [&](std::uint32_t bound) { return static_cast<std::uint32_t>(random() % bound); };
+    std::uint64_t kept = 0;
+    std::uint64_t split = 0;
+    for (unsigned round = 0; round < 200u; ++round) {
+        for (std::size_t word = 0; word < TableWords; word += 8u) {
+            const auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + pick(64u) * 256ull)), TableFormat8888UNorm, TableType2D, 1u + pick(4u));
+            std::copy(words.begin(), words.end(), table + word);
+        }
+        for (auto& word : samplerTable) word = pick(3u);
+        std::vector<std::unique_ptr<IrValue>> values;
+        IrResourcePlan plan;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.userDataCount = 0u;
+        plan.stage = IrShaderStage::Compute;
+        const auto heap = [&](const std::array<std::uint32_t, 4>& words) {
+            const auto source = static_cast<std::uint32_t>(plan.descriptorSources.size());
+            plan.descriptorSources.emplace_back();
+            for (std::uint32_t word = 0; word < 4u; ++word) {
+                auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, word);
+                value->SetImmediateU32(words[word]);
+                plan.descriptorSources[source].dwords[word] = value.get();
+                values.push_back(std::move(value));
+            }
+            plan.descriptorSources[source].dwordCount = 4u;
+            return source;
+        };
+        const std::uint32_t stride = std::array{32u, 64u, 128u}[pick(3u)];
+        const std::uint32_t records = 1u + pick(static_cast<std::uint32_t>(TableWords * 4u / stride) - 8u);
+        const auto heapSource = heap(TableV(table, stride, records));
+        const std::uint32_t images = 1u + pick(3u);
+        for (std::uint32_t index = 0; index < images; ++index) {
+            TableColumn column;
+            column.heapSource = heapSource;
+            column.stride = stride;
+            column.offset = stride > 32u ? pick(2u) * 32u : 0u;
+            column.addend = pick(2u) * stride;
+            column.dwordCount = 8u;
+            plan.descriptorSources.emplace_back().tableColumn = column;
+            ImageResource image;
+            image.source = static_cast<std::uint32_t>(plan.descriptorSources.size() - 1u);
+            image.table = index;
+            image.resourceClass = ImageResourceClass::Sampled;
+            image.dimension = RdnaImageDimension::Dim2D;
+            image.read = true;
+            image.tableOperation = TableOperation::Supported;
+            plan.info.images.push_back(image);
+            plan.materializationSources.push_back(image.source);
+        }
+        const bool mixed = pick(6u) == 0u;
+        if (mixed) plan.info.images.back().resourceClass = ImageResourceClass::Storage;
+        for (const auto& image : plan.info.images) plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        const auto samplerHeap = heap(TableV(samplerTable.data(), 16u, 16u));
+        TableColumn samplerColumn;
+        samplerColumn.heapSource = samplerHeap;
+        samplerColumn.stride = 16u;
+        samplerColumn.dwordCount = 4u;
+        samplerColumn.sampler = true;
+        plan.descriptorSources.emplace_back().tableColumn = samplerColumn;
+        SamplerResource sampler;
+        sampler.source = static_cast<std::uint32_t>(plan.descriptorSources.size() - 1u);
+        sampler.table = images;
+        plan.info.samplers.push_back(sampler);
+        plan.materializationSources.push_back(sampler.source);
+        plan.info.sampledPairs = {{0u, 0u}};
+        Memory memory;
+        memory.begin = reinterpret_cast<std::uintptr_t>(table);
+        memory.end = memory.begin + TableWords * 4u;
+        const bool hole = pick(4u) == 0u;
+        if (hole) {
+            memory.holeBegin = memory.begin + static_cast<std::uint64_t>(pick(static_cast<std::uint32_t>((static_cast<std::uint64_t>(records) * stride + 4095u) / 4096u))) * 4096u;
+            memory.holeEnd = memory.holeBegin + 4096u;
+        }
+        SrtRuntime runtime{};
+        runtime.userContext = &memory;
+        runtime.readMemory = +[](void* context, std::uint64_t address, std::uint32_t* value) {
+            auto& held = *static_cast<Memory*>(context);
+            if (address >= held.begin && address < held.end) ++held.reads;
+            std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(*value));
+            return true;
+        };
+        runtime.accessible = +[](void* context, std::uint64_t address, std::uint64_t bytes) {
+            const auto& held = *static_cast<const Memory*>(context);
+            return held.holeEnd == 0u || address + bytes <= held.holeBegin || address >= held.holeEnd;
+        };
+        runtime.readableUnread = runtime.accessible;
+        ResourceSnapshot read;
+        ResourceMaterializer{}.Materialize(plan, runtime, read);
+        require(memory.reads != 0u, "heap table shapes: the reference capture read no record");
+        require(std::ranges::none_of(read.tables.tables, [](const auto& column) { return column.shapeOnly; }), "heap table shapes: a capture without the image heap kept only a shape");
+        memory.reads = 0;
+        runtime.heapTableShapes = true;
+        ResourceSnapshot shaped;
+        ResourceMaterializer{}.Materialize(plan, runtime, shaped);
+        require(shaped.tables.tables.size() == images + 1u, "heap table shapes: a table is missing");
+        const auto& samplers = shaped.tables.tables.back();
+        require(!samplers.shapeOnly && samplers.codes == read.tables.tables.back().codes && samplers.words == read.tables.tables.back().words, "heap table shapes: a sampler table lost its contents");
+        bool all = true;
+        for (std::uint32_t index = 0; index < images; ++index) {
+            const auto& column = shaped.tables.tables[index];
+            const auto& whole = read.tables.tables[index];
+            all = all && column.shapeOnly;
+            require(!column.shapeOnly || (shapes && !mixed), "heap table shapes: a table the shader binds kept only its shape");
+            require(column.base == whole.base && column.size == whole.size && column.records == whole.records && column.keys == whole.keys && column.fault == whole.fault, "heap table shapes: the shape differs from the read table");
+            if (column.shapeOnly) require(column.codes.empty() && column.words.empty(), "heap table shapes: a shape carries contents");
+            else require(column.codes == whole.codes && column.words == whole.words, "heap table shapes: a table read in full differs");
+        }
+        if (shapes && !mixed && !hole) require(all, "heap table shapes: a plain table was read");
+        if (all && std::getenv("APS5_VERIFY_HEAP_TABLE_SHAPES") == nullptr) require(memory.reads == 0u, "heap table shapes: a shape read table records");
+        require(ResourceMaterializer::BindlessTables(plan.info, plan.stage, shaped) == ResourceMaterializer::BindlessTables(plan.info, plan.stage, read), "heap table shapes: the registered records differ from the read table's");
+        const auto reasons = [&](const ResourceSnapshot& snapshot) {
+            const auto resolved = ResourceMaterializer::UnboundImageTables(plan.info, snapshot);
+            return std::ranges::count_if(resolved->poison, [](const auto& record) { return record.reason == ImageTableAbi::PoisonReason::Unmapped || record.reason == ImageTableAbi::PoisonReason::Inactive; });
+        };
+        require(reasons(shaped) == reasons(read), "heap table shapes: an unmapped record went unreported");
+        kept += all ? 1u : 0u;
+        split += hole && !all ? 1u : 0u;
+    }
+    require(shapes ? kept > 100u && split > 10u : kept == 0u, "heap table shapes: the rounds did not cover both ways");
+    std::cout << "heap table shape tests passed\n";
+}
+
 struct GuestShaderMode {
     explicit GuestShaderMode(bool gcn) : previous(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(gcn); }
     ~GuestShaderMode() { ShaderRecompiler::SetGcnGuestShaders(previous); }
@@ -9744,6 +10075,13 @@ void verifyMeshConfiguration() {
         std::vector<std::uint64_t> full;
         RecompileCacheKey::Build(fragment, full);
         require(masked != full, "the quad pixel mask is not part of the recompile cache key");
+        for (const std::uint8_t mask : {std::uint8_t{0x1}, std::uint8_t{0x6}, std::uint8_t{0x8}, std::uint8_t{0x9}}) {
+            fragment.context.pixel->quadPixelMask = mask;
+            std::vector<std::uint64_t> other;
+            RecompileCacheKey::Build(fragment, other);
+            require(other == masked, "quad pixel masks the shader reads at run time gave different recompile cache keys");
+        }
+        fragment.context.pixel->quadPixelMask = 0xfu;
         fragment.context.pixel->quadSampleMask = {0x1u, 0x2u, 0x0u, 0xffffu};
         const auto sampled = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(fragment));
         require(sampled.request.context.pixel.has_value() && sampled.request.context.pixel->quadSampleMask == std::array<std::uint16_t, 4>{0x1u, 0x2u, 0x0u, 0xffffu}, "the quad sample masks were lost in serialization");
@@ -14959,6 +15297,14 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--heap-table-shapes") {
+            verifyHeapTableShapes();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bindless-column-reuse") {
+            verifyBindlessColumnReuse();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {

@@ -35,7 +35,7 @@ bool Driver::captureStable(std::span<const ShaderRecompiler::MemoryRegion> captu
     for (const auto& region : captured) {
         if (!stable) break;
         known.resize(region.bytes.size());
-        const auto policy = validateSkipEnabled() ? classifyPendingWrite(region.guestAddress, region.bytes.size(), reason, pending, known) : Policy::Sync;
+        const auto policy = validateSkipEnabled() ? orderPendingWrite(region.guestAddress, region.bytes.size(), reason, pending, known) : Policy::Sync;
         if (policy == Policy::KnownValue || policy == Policy::VerifyKnownValue) {
             stable = std::memcmp(known.data(), region.bytes.data(), known.size()) == 0;
             if (policy != Policy::VerifyKnownValue) continue;
@@ -182,7 +182,7 @@ bool Driver::validateCaptured(std::uint64_t program, std::uint32_t queue, std::s
         std::uint64_t ValidateCounters::*regionReason = &ValidateCounters::syncedOff;
         const auto offset = knownBytes.size();
         knownBytes.resize(offset + region.bytes.size());
-        auto policy = classifyPendingWrite(region.guestAddress, region.bytes.size(), regionReason, view, std::span(knownBytes).subspan(offset));
+        auto policy = orderPendingWrite(region.guestAddress, region.bytes.size(), regionReason, view, std::span(knownBytes).subspan(offset));
         const bool known = policy == Policy::KnownValue || policy == Policy::VerifyKnownValue;
         if (!known) knownBytes.resize(offset);
         if (policy != Policy::Sync && policy != Policy::None) {

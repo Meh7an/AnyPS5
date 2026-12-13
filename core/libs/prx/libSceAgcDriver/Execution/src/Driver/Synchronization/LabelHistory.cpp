@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueOrder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -33,6 +34,7 @@ void Driver::noteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t 
     if ((opcode != 0x3c && opcode != 0x93) || packet.size() < 7 || ((packet[1] >> 4u) & 3u) != 1u) return;
     const auto bytes = Pm4::WaitAwaitedBytes(packet);
     const std::uint64_t address = (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
+    Graphics::QueueOrder::Acquire(queue, address, bytes);
     const auto passed = eventSerial.load(std::memory_order_acquire);
     std::lock_guard lock(labelStoresMutex);
     for (std::size_t offset = 0; offset < bytes; offset += 4) labelTakes.Pass(queue, address + offset, passed);
@@ -44,6 +46,9 @@ void Driver::retireLabelTakes(std::uint32_t queue, std::uint64_t received) {
 }
 
 void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+    if (Graphics::QueueOrder::Enabled()) {
+        for (const auto& store : Pm4::DecodeStores(packet)) Graphics::QueueOrder::Release(queue, store.address, static_cast<std::size_t>(store.bytes));
+    }
     const auto mayTake = [&](std::uint64_t address, std::uint64_t bytes) {
         for (std::uint64_t offset = 0; offset < bytes; offset += 4) {
             if (labelTakes.MayHavePass(queue, address + offset)) return true;

@@ -30,6 +30,8 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
+    void CompareAhead(std::span<BindlessPrepared> prepared) override;
+    bool RangePending(const BindlessPrepared& prepared) override;
 
 private:
     Context context;

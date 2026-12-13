@@ -14,7 +14,7 @@
 
 namespace AgcDriver::DriverDetail {
 
-std::atomic<std::uint64_t> knownValueEntries{0}, knownValueReads{0}, knownValueVerified{0}, knownValueMismatches{0};
+std::atomic<std::uint64_t> knownValueEntries{0}, knownValueReads{0}, knownValueVerified{0}, knownValueMismatches{0}, unorderedReads{0};
 std::array<std::atomic<std::uint64_t>, CopyPaths> copyPathCounts{};
 
 bool Driver::matchesCopyKernel(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {

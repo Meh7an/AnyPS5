@@ -722,6 +722,12 @@ bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_
     return true;
 }
 
+bool ShaderMemory::readableUnread(void* context, std::uint64_t address, std::uint64_t bytes) {
+    const auto& self = *static_cast<const ShaderMemory*>(context);
+    if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return false;
+    return GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+}
+
 bool ShaderMemory::pending(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& self = *static_cast<const ShaderMemory*>(context);
     if (self.pendingSpan == nullptr || bytes == 0) return false;
@@ -952,6 +958,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.readMemory = &read;
     runtime.readSpecializationMemory = &read;
     runtime.accessible = &accessible;
+    runtime.readableUnread = &readableUnread;
     runtime.pendingWrite = &pending;
     runtime.readWords = &readWords;
     runtime.stampWrites = &stampWrites;

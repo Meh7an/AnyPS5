@@ -28,6 +28,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -43,8 +44,11 @@ constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u) | (2u << 11u);
+constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u);
+constexpr std::array<std::array<std::uint32_t, 4>, 4> NibbleOfChannel{{{0u, 1u, 2u, 3u}, {2u, 1u, 0u, 3u}, {3u, 2u, 1u, 0u}, {1u, 2u, 3u, 0u}}};
+constexpr std::array<std::uint32_t, 4> MappingOfSwap{0xe4u, 0xc6u, 0x1bu, 0x93u};
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
+constexpr std::uint32_t RenderTargetAttrib3 = 0x09000000u | (27u << 14u) | (1u << 30u);
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t Float16Export = 4;
 
@@ -56,7 +60,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 32> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 128> Programs{};
 std::size_t programCount = 0;
 
 struct Golden {
@@ -152,17 +156,29 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3) {
+std::uint32_t Reordered(std::uint32_t reversedWord, std::uint32_t swap) {
+    std::uint32_t word = 0;
+    for (std::uint32_t channel = 0; channel < 4u; ++channel) word |= ((reversedWord >> (4u * (3u - channel))) & 0xfu) << (4u * NibbleOfChannel[swap][channel]);
+    return word;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, std::uint32_t swap, const Block* keys = nullptr) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Unorm4_4_4_4Info;
+    cx[0x31c] = Unorm4_4_4_4Info | (swap << 11u);
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    if (keys != nullptr) {
+        cx[0x31c] |= 0x10000000u;
+        cx[0x31e] = 0;
+        cx[0x325] = static_cast<std::uint32_t>(keys->Address() >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(keys->Address() >> 40u);
+    }
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16_UINT && color.elementBytes == 2 && color.componentMapping == 0x1bu && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.bytes == block.bytes, "the 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
+    Require(color.format == VK_FORMAT_R16_UINT && color.elementBytes == 2 && color.componentMapping == MappingOfSwap[swap] && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.bytes == block.bytes, "the 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
 }
 
@@ -272,10 +288,10 @@ std::string Describe(std::array<float, 4> rgba) {
     return text;
 }
 
-void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t attrib3, ColorTileMode mode, const char* kind) {
+void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t attrib3, ColorTileMode mode, std::uint32_t swap, const std::string& kind) {
     const ColorTargetLayout layout(Width, Height, mode, 2);
     Require(layout.Bytes() == block.bytes, "the test surface size disagrees with its layout");
-    const auto color = DecodeTarget(block, attrib3);
+    const auto color = DecodeTarget(block, attrib3, swap);
     auto before = Fill(block);
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float infinity = std::numeric_limits<float>::infinity();
@@ -294,7 +310,7 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
     }};
     for (const auto& golden : float32Cases) {
         Draw(device, color, Float32Export, Float32Program(golden.rgba));
-        ExpectSurface(device, block, layout, before, golden.word, std::string("a 32_ABGR export of ") + Describe(golden.rgba) + " into a " + kind + " 4_4_4_4 unorm target");
+        ExpectSurface(device, block, layout, before, Reordered(golden.word, swap), std::string("a 32_ABGR export of ") + Describe(golden.rgba) + " into a " + kind + " 4_4_4_4 unorm target");
         before = ReadBack(device, block);
     }
     const std::array<Golden, 7> float16Cases{{
@@ -308,8 +324,35 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
     }};
     for (const auto& golden : float16Cases) {
         Draw(device, color, Float16Export, Float16Program(golden.rgba));
-        ExpectSurface(device, block, layout, before, golden.word, std::string("an FP16_ABGR export of ") + Describe(golden.rgba) + " into a " + kind + " 4_4_4_4 unorm target");
+        ExpectSurface(device, block, layout, before, Reordered(golden.word, swap), std::string("an FP16_ABGR export of ") + Describe(golden.rgba) + " into a " + kind + " 4_4_4_4 unorm target");
         before = ReadBack(device, block);
+    }
+}
+
+void CompressedTargetTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::uint32_t swap) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    Require(layout.Bytes() == block.bytes, "the compressed test surface size disagrees with its layout");
+    struct Clear {
+        std::uint8_t key;
+        std::uint32_t word;
+    };
+    for (const auto& clear : {Clear{0x00u, 0x0000u}, Clear{0x40u, 0x000fu}, Clear{0x80u, 0xfff0u}, Clear{0xc0u, 0xffffu}, Clear{0xffu, 0x5555u}}) {
+        AgcDriver::Graphics::StorageTexture::FlushPending(block.Address(), block.bytes, nullptr, "test fill");
+        device.WaitIdle();
+        std::memset(block.data, 0x55, block.bytes);
+        std::memset(keys.data, clear.key, keys.bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto color = DecodeTarget(block, RenderTargetAttrib3, swap, &keys);
+        Require(color.dccAddress == keys.Address() && color.dccAlphaOnMsb == (swap < 2u), "the compressed 4_4_4_4 unorm target did not decode its DCC keys and alpha position");
+        const std::array<float, 4> rgba{1.0f, 0.5f, 0.0f, 0.25f};
+        Draw(device, color, Float32Export, Float32Program(rgba));
+        const std::vector<std::uint16_t> outside(block.bytes / 2u, static_cast<std::uint16_t>(clear.key == 0xffu ? clear.word : Reordered(clear.word, swap)));
+        char what[96];
+        std::snprintf(what, sizeof(what), "a draw into a 4_4_4_4 unorm target (swap %u) with DCC keys 0x%02x", swap, clear.key);
+        ExpectSurface(device, block, layout, outside, Reordered(0xf804u, swap), what);
+        std::vector<std::byte> stored(layout.Bytes() / 256u);
+        AgcDriver::GuestMemory::Read(keys.Address(), stored, 1);
+        Require(std::ranges::all_of(stored, [](std::byte key) { return key == std::byte{0xff}; }), std::string(what) + " left a clear code in its keys");
     }
 }
 
@@ -320,7 +363,13 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Block linear(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
-        TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, "linear");
+        for (std::uint32_t swap = 0; swap < 4u; ++swap) TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, swap, "linear swap " + std::to_string(swap));
+        std::vector<std::unique_ptr<Block>> tiled;
+        for (std::uint32_t swap = 0; swap < 4u; ++swap) {
+            auto& target = *tiled.emplace_back(std::make_unique<Block>(ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 2).Bytes()));
+            auto& keys = *tiled.emplace_back(std::make_unique<Block>(BlockBytes));
+            CompressedTargetTests(*device, target, keys, swap);
+        }
         std::puts("4_4_4_4 unorm color target tests passed");
         return 0;
     } catch (const std::exception& error) {

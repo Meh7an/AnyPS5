@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <ranges>
 #include <span>
 #include <string>
 #include <vector>
@@ -58,6 +59,19 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xf4080100u, 0xfa000010u,
     0xbf8cc07fu,
     Vop2(0x25u, 2u, 0xffu, 2u), Constant,
+    0xe0701000u, BufferOperands,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> UserConstantCode{
+    Vop2(0x1au, 1u, 0x82u, 0u),
+    0xf4080100u, 0xfa000000u,
+    0xbf8cc07fu,
+    0xe0301000u, BufferOperands,
+    0xbf8c3f70u,
+    0xf4080100u, 0xfa000010u,
+    0xbf8cc07fu,
+    Vop2(0x25u, 2u, 2u, 2u),
     0xe0701000u, BufferOperands,
     0xbf810000u,
 };
@@ -276,6 +290,61 @@ void ProbeRegionNeighbour(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) Require(neighbour[tid] == tid, "region probe storage result changed");
 }
 
+ShaderRecompiler::RecompileResult CompileUserConstant(AgcDriver::VulkanDevice& device, const std::uint32_t* input, const std::uint32_t* output, std::uint32_t constant) {
+    const auto in = BufferDescriptor(input, Bytes);
+    const auto out = BufferDescriptor(output, Bytes);
+    std::copy(in.begin(), in.end(), Table.begin());
+    std::copy(out.begin(), out.end(), Table.begin() + 4);
+    const auto table = reinterpret_cast<std::uintptr_t>(Table.data());
+    const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(table), static_cast<std::uint32_t>(table >> 32u), constant};
+    const std::span<const std::uint32_t> code(UserConstantCode);
+    const std::span<const std::uint32_t> tableWords(Table);
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}, {table, std::as_bytes(tableWords)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 0}
+    };
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+void ProbeChangedConstants(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    Fill(guest.InputA(), 0x1000u);
+    Fill(guest.InputB(), 0x2000u);
+    Fill(guest.InputC(), 0x3000u);
+    constexpr std::uint32_t compiledConstant = 0x00a50000u;
+    const auto compiled = CompileUserConstant(device, guest.InputA(), guest.OutputO(), compiledConstant);
+    const auto run = [&](const std::uint32_t* input, std::uint32_t constant, const std::string& what) {
+        auto relocated = Relocate(compiled, input, Bytes, guest.OutputO());
+        std::size_t replaced = 0;
+        for (auto& binding : relocated.bindings) {
+            if (binding.role != ShaderRecompiler::DescriptorRole::ShaderData) continue;
+            for (auto& word : binding.guestDescriptor) {
+                if (word != compiledConstant) continue;
+                word = constant;
+                ++replaced;
+            }
+        }
+        Require(replaced == 1, "constant probe: the program does not take its user word from its shader data");
+        Reset(guest.OutputO());
+        device.Dispatch(relocated, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(UserConstantCode.data()));
+        device.WaitIdle();
+        Expect(input, guest.OutputO(), constant, what);
+    };
+    run(guest.InputA(), 0x00100000u, "constant probe warmup");
+    const auto before = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    run(guest.InputC(), 0x00200000u, "an input read in place at another address with another constant");
+    run(guest.InputB(), 0x00300000u, "a copied input at another address with another constant");
+    run(guest.InputC(), 0x00400000u, "the input read in place again with another constant");
+    run(guest.InputA(), 0x00500000u, "the input back at the template's address with another constant");
+    const auto after = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Require(after.moved == before.moved + 3 && after.exact == before.exact + 1 && after.refused == before.refused, "constant probe: the dispatches were not served by the template");
+    Require(after.inPlace >= before.inPlace + 2, "constant probe: no moved input was read in place");
+}
+
 struct Step {
     std::uint64_t checked, exact, moved, refused, rebuilt, kept, served;
 };
@@ -393,6 +462,7 @@ int main(int argc, char** argv) {
         ProbeOldInput(*device, guest, Preparation::BeforeStore);
         ProbeOldInput(*device, guest, Preparation::AfterStore);
         ProbeRegionNeighbour(*device, guest);
+        ProbeChangedConstants(*device, guest);
         std::puts("dispatch move tests passed");
         return 0;
     } catch (const std::exception& error) {
