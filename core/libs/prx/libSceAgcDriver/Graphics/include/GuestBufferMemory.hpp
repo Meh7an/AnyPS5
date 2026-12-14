@@ -521,6 +521,7 @@ public:
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
+    bool HasStagedRegions() const;
     bool SpaceOnly() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();

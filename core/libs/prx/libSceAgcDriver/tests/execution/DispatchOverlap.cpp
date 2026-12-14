@@ -30,6 +30,7 @@ constexpr std::uint32_t BufferBytes = Lanes * 4u;
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Builds = 4;
+constexpr std::uint32_t Repeats = 6;
 
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreOne{0x34020082u, 0x4a040081u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreTwo{0x34020082u, 0x4a040082u, 0xe0701000u, 0x80000201u, 0xbf810000u};
@@ -41,6 +42,7 @@ const std::array<const std::uint32_t*, Builds> StoreCodes{StoreOne.data(), Store
 
 std::array<std::uint32_t*, Builds> Targets{};
 std::uint32_t* Spare = nullptr;
+bool OnGraphicsQueue = false;
 std::uint32_t* Copied = nullptr;
 
 std::uint32_t* NewBlock() {
@@ -93,7 +95,7 @@ void AddUserSgprs(std::vector<std::uint32_t>& words, std::uint32_t count) {
 
 void Submit(std::vector<std::uint32_t>& words) {
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, "submission failed");
+    check((OnGraphicsQueue ? sceAgcDriverSubmitDcb(&packet) : sceAgcDriverSubmitAcb(ComputeQueue, &packet)) == 0, "submission failed");
     AgcDriverWaitIdle_nid_postfix();
 }
 
@@ -157,7 +159,7 @@ std::uint64_t ReadAfterWrite(bool dependent) {
     return joined;
 }
 
-std::uint64_t WriteAfterAccess(bool afterRead) {
+std::uint64_t WriteAfterAccess(bool afterRead, bool mayMeet = false) {
     Clear();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Targets[0][lane] = lane + 5u;
     auto words = Header();
@@ -178,21 +180,29 @@ std::uint64_t WriteAfterAccess(bool afterRead) {
     Submit(words);
     const auto joined = Overlapped() - before;
     if (afterRead) Expect(Copied, 5, "a dispatch reading memory the next unordered one overwrites");
+    if (mayMeet && !afterRead) {
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Targets[0]), BufferBytes);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) check(Targets[0][lane] == lane + 1u || Targets[0][lane] == lane + 2u, "two unordered writers of one buffer left a value neither wrote");
+        return joined;
+    }
     Expect(Targets[0], 2, afterRead ? "a dispatch overwriting what the previous unordered one read" : "a dispatch overwriting what the previous unordered one wrote");
     return joined;
 }
 
-void SameBuildTwice() {
+std::uint64_t OneBuildRepeated() {
     Clear();
+    const std::array<std::uint32_t*, Repeats> outputs{Targets[0], Targets[1], Targets[2], Targets[3], Spare, Copied};
     auto words = Header();
     AddUserSgprs(words, 4);
-    AddBuffer(words, 0x240u, Targets[0]);
-    AddDispatch(words, StoreCodes[0]);
-    AddBuffer(words, 0x240u, Spare);
-    AddDispatch(words, StoreCodes[0]);
+    for (auto* output : outputs) {
+        AddBuffer(words, 0x240u, output);
+        AddDispatch(words, StoreCodes[0]);
+    }
+    const auto before = Overlapped();
     Submit(words);
-    Expect(Targets[0], 1, "one build twice, first target");
-    Expect(Spare, 1, "one build twice, second target");
+    const auto joined = Overlapped() - before;
+    for (std::uint32_t index = 0; index < Repeats; ++index) Expect(outputs[index], 1, "one build repeated, target " + std::to_string(index + 1));
+    return joined;
 }
 
 }
@@ -203,29 +213,32 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
         }
-        const bool off = argc > 1 && std::string(argv[1]) == "--off";
+        const std::string mode = argc > 1 ? argv[1] : "";
+        const bool off = mode == "--off";
+        const bool wide = !off && mode != "--narrow";
+        const bool writesMeet = mode == "--writes";
         for (const auto* code : StoreCodes) Register(code, sizeof(StoreOne));
         Register(CopyCode.data(), sizeof(CopyCode));
         for (auto& target : Targets) target = NewBlock();
         Spare = NewBlock();
         Copied = NewBlock();
 
-        for (int round = 0; round < 3; ++round) {
-            const auto joined = RunBuilds(false);
-            const std::uint64_t expected = off ? 0 : Builds - 1;
-            check(joined == expected, "unordered dispatches of " + std::to_string(Builds) + " builds, round " + std::to_string(round + 1) + ": " + std::to_string(joined) + " joined a run, expected " + std::to_string(expected));
-            const auto ordered = RunBuilds(true);
-            check(ordered == 0, "dispatches ordered by partial flushes, round " + std::to_string(round + 1) + ": " + std::to_string(ordered) + " joined a run, expected 0");
-            SameBuildTwice();
-            const auto dependent = ReadAfterWrite(true);
-            check(dependent == 0, "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected 0");
-            const auto afterRead = WriteAfterAccess(true);
-            check(afterRead == 0, "a dispatch overwriting what the previous unordered one read, round " + std::to_string(round + 1) + ": " + std::to_string(afterRead) + " joined a run, expected 0");
-            const auto afterWrite = WriteAfterAccess(false);
-            check(afterWrite == 0, "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected 0");
-            const auto disjoint = ReadAfterWrite(false);
-            const std::uint64_t disjointExpected = off ? 0 : 1;
-            check(disjoint == disjointExpected, "a dispatch reading memory the previous unordered one does not write, round " + std::to_string(round + 1) + ": " + std::to_string(disjoint) + " joined a run, expected " + std::to_string(disjointExpected));
+        for (const bool graphics : {false, true}) {
+            OnGraphicsQueue = graphics;
+            const bool overlaps = graphics ? wide : !off;
+            const std::string queue = graphics ? "graphics queue, " : "compute ring, ";
+            for (int round = 0; round < 3; ++round) {
+                const auto expect = [&](std::uint64_t joined, std::uint64_t expected, const std::string& what) {
+                    check(joined == expected, queue + what + ", round " + std::to_string(round + 1) + ": " + std::to_string(joined) + " joined a run, expected " + std::to_string(expected));
+                };
+                expect(RunBuilds(false), overlaps ? Builds - 1 : 0, "unordered dispatches of " + std::to_string(Builds) + " builds");
+                expect(RunBuilds(true), 0, "dispatches ordered by partial flushes");
+                expect(OneBuildRepeated(), overlaps ? Repeats - 1 : 0, "one build repeated with other buffers");
+                expect(ReadAfterWrite(true), 0, "a dispatch reading what the previous unordered one wrote");
+                expect(WriteAfterAccess(true), 0, "a dispatch overwriting what the previous unordered one read");
+                expect(WriteAfterAccess(false, writesMeet), writesMeet ? 1 : 0, "a dispatch overwriting what the previous unordered one wrote");
+                expect(ReadAfterWrite(false), overlaps ? 1 : 0, "a dispatch reading memory the previous unordered one does not write");
+            }
         }
         std::printf("dispatch overlap: %s\n", off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
 

@@ -1069,9 +1069,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 return device->PrepareDispatch(*result, *served, prepareThreads, address, std::nullopt, registeredViews, borderColorTable, true);
             });
         }
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, htileTiles, singleElement, shaderMemory, registeredShader, indirectArguments, threadGroup, source = indirectSource(), earlyPreparation] {
+        bool unorderedDispatch = false;
+        const auto orderQueue = Graphics::Recorder::TakeDispatchOrder(unorderedDispatch);
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, orderQueue, unorderedDispatch, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, htileTiles, singleElement, shaderMemory, registeredShader, indirectArguments, threadGroup, source = indirectSource(), earlyPreparation] {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(indirectArguments != 0 ? 0x16 : 0x15, queueId);
+            Graphics::Recorder::SetDispatchOrder(orderQueue, unorderedDispatch);
+            struct ClearOrder {
+                ~ClearOrder() { Graphics::Recorder::SetDispatchOrder(0, false); }
+            } clearOrder;
             struct SourceScope {
                 IndirectSource& current;
                 IndirectSource previous;

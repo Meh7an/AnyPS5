@@ -8901,9 +8901,21 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
 }
 
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
-    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
-    for (const auto& region : regions) out.push_back({region.begin, region.end, 0});
-    for (const auto& [begin, end] : writes) out.push_back({begin, end, Recorder::RunAccessWritten});
+    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten | Recorder::RunAccessAddress});
+    const bool writeOnly = Recorder::WritesMayOverlap();
+    for (const auto& region : regions) {
+        if (writeOnly && std::any_of(writes.begin(), writes.end(), [&](const auto& write) { return write.first <= region.begin && region.end <= write.second; })) continue;
+        out.push_back({region.begin, region.end, 0});
+    }
+    for (const auto& [begin, end] : writes) {
+        const auto* found = owner(begin, end);
+        const bool staged = found == nullptr || found->direct == nullptr;
+        out.push_back({begin, end, Recorder::RunAccessWritten | (staged ? Recorder::RunAccessStaged : 0u)});
+    }
+}
+
+bool GuestBufferMemory::HasStagedRegions() const {
+    return std::any_of(regions.begin(), regions.end(), [](const auto& region) { return region.direct == nullptr && (region.gpuCopy || region.mirror != nullptr); });
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {

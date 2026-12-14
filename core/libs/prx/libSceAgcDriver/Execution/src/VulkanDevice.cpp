@@ -7225,7 +7225,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-        Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
+        Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables, Graphics::Recorder::PeekUnorderedDispatch() != 0u);
     }
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
     resources.RequireGuestBuffers();
@@ -7238,12 +7238,20 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
-    const bool overlapCapable = !split && !record.shader->program->bindlessHeap && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    const bool overlapCapable = !split && (!record.shader->program->bindlessHeap || Graphics::Recorder::WideDispatchOverlap()) && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
     VkAccessFlags covered = 0;
     bool overlapped = false;
-    const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    if (overlapCapable && unordered && record.bindings == nullptr && Graphics::Recorder::WideDispatchOverlap() && recorder.RunHolds(overlapQueue, runOwners)) {
+        if (auto own = resources.PrepareOwnData(recorder, *record.shader); own != nullptr) {
+            runOwners = {own.get(), own.get()};
+            record.bindings = std::move(own);
+            record.dataRefresh = RecordedDispatch::DataRefresh::None;
+            std::erase_if(runAccesses, [](const auto& access) { return (access[2] & Graphics::Recorder::RunAccessBuffer) != 0; });
+        }
+    }
     const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;

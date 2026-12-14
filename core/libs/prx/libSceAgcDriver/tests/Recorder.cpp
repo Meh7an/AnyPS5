@@ -20387,6 +20387,119 @@ void smallElementDetileTests(Device& device) {
     std::cout << "small element detile tests passed\n";
 }
 
+void ownDispatchDataTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    DescriptorCache cache(context);
+    context.descriptorCache = &cache;
+    const auto build = [](std::vector<std::uint32_t> words) {
+        ShaderRecompiler::RecompileResult program;
+        ShaderRecompiler::DescriptorBinding binding;
+        binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+        binding.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+        binding.descriptorSet = 0;
+        binding.binding = 0;
+        binding.count = 1;
+        binding.guestDescriptor = std::move(words);
+        program.bindings.push_back(binding);
+        return program;
+    };
+    const auto first = build({1, 2, 3, 4});
+    const auto second = build({5, 6, 7, 8});
+    const auto longer = build({5, 6, 7, 8, 9});
+    ShaderResources resources(context, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &first, 0});
+    const auto hash = resources.DataWordsHash();
+    auto own = resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &second, 0});
+    auto other = resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &first, 0});
+    Require(own != nullptr && other != nullptr && own->allocation.set != VK_NULL_HANDLE && other->allocation.set != VK_NULL_HANDLE, "a cached build gave a dispatch no data of its own");
+    Require(own->allocation.set != other->allocation.set, "two dispatches of one cached build share a descriptor set");
+    const auto holds = [](const ShaderResources::DrawBindings& bindings, std::array<std::uint32_t, 4> words) {
+        return bindings.snapshots.size() == 1 && bindings.snapshots[0].bytes == sizeof(words) && std::memcmp(bindings.snapshots[0].Bytes().data(), words.data(), sizeof(words)) == 0;
+    };
+    Require(holds(*own, {5, 6, 7, 8}) && holds(*other, {1, 2, 3, 4}), "a dispatch's own data does not hold its words");
+    Require(resources.DataWordsHash() == hash, "a dispatch's own data changed the words of the cached build");
+    Require(resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &longer, 0}) == nullptr, "a dispatch whose data has another size took the cached build's layout");
+    own.reset();
+    other.reset();
+    recorder.Submit();
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "own dispatch data checked\n";
+}
+
+void dispatchRunAccessTests() {
+    using Run = DispatchRunAccess;
+    constexpr std::array<std::uint64_t, 7> kinds{0, Run::Written, Run::Written | Run::Staged, Run::Image, Run::Image | Run::Written, Run::Buffer, Run::Buffer | Run::Written};
+    const auto meets = [](const Run::Access& access, const Run::Access& member, bool knownOnly, bool writesMeet) {
+        const auto either = access[2] | member[2];
+        if (((access[2] ^ member[2]) & (Run::Image | Run::Buffer)) != 0 || access[0] >= member[1] || member[0] >= access[1]) return false;
+        if (writesMeet && access[2] == Run::Written && member[2] == Run::Written) return false;
+        if (knownOnly && (either & Run::Address) != 0 && (either & Run::Staged) == 0) return false;
+        return (either & Run::Written) != 0;
+    };
+    std::uint32_t state = 0x2545f491u;
+    const auto next = [&](std::uint32_t limit) {
+        state ^= state << 13u;
+        state ^= state >> 17u;
+        state ^= state << 5u;
+        return state % limit;
+    };
+    const auto random = [&]() -> Run::Access {
+        if (next(24) == 0) return {0, std::numeric_limits<std::uint64_t>::max(), Run::Written | Run::Address};
+        const std::uint64_t begin = next(4000);
+        return {begin, begin + 1u + next(12), kinds[next(static_cast<std::uint32_t>(kinds.size()))]};
+    };
+    std::size_t conflicts = 0, checks = 0;
+    for (std::uint32_t round = 0; round < 400; ++round) {
+        Run run;
+        std::vector<Run::Access> members;
+        for (std::uint32_t member = 0; member < 60; ++member) {
+            const auto access = random();
+            for (const bool knownOnly : {false, true}) {
+                for (const bool writesMeet : {false, true}) {
+                    const bool expected = std::any_of(members.begin(), members.end(), [&](const auto& earlier) { return meets(access, earlier, knownOnly, writesMeet); });
+                    Require(run.Conflicts(std::span(&access, 1), knownOnly, writesMeet) == expected, "the run's range sets and the comparison with every member disagree");
+                    conflicts += expected ? 1u : 0u;
+                    ++checks;
+                }
+            }
+            members.push_back(access);
+            run.Add(std::span(&access, 1));
+        }
+        run.Clear();
+        const Run::Access all{0, std::numeric_limits<std::uint64_t>::max(), Run::Written | Run::Staged};
+        Require(!run.Conflicts(std::span(&all, 1), false, false), "a cleared run still conflicts");
+    }
+    Require(conflicts > checks / 20u && conflicts < checks, "the random run accesses did not cover both answers");
+    std::cout << "dispatch run accesses: " << checks << " answers equal, " << conflicts << " conflicts\n";
+}
+
+void addressRunAccessTests(Recorder& recorder) {
+    std::unique_lock gpu(GpuMutex());
+    constexpr auto written = Recorder::RunAccessWritten;
+    constexpr Recorder::RunAccess anywhere{0, std::numeric_limits<std::uint64_t>::max(), written | Recorder::RunAccessAddress};
+    const auto joins = [&](const Recorder::RunAccess& first, const Recorder::RunAccess& second, std::uint32_t queue = 1) {
+        int owners[2]{};
+        const void* firstOwner = &owners[0];
+        const void* secondOwner = &owners[1];
+        static_cast<void>(recorder.Commands());
+        recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), std::span(&first, 1));
+        Require(recorder.RunHolds(1, std::span<const void* const>(&firstOwner, 1)) && !recorder.RunHolds(1, std::span<const void* const>(&secondOwner, 1)) && !recorder.RunHolds(2, std::span<const void* const>(&firstOwner, 1)), "a run does not know its owners");
+        bool overlapped = false;
+        static_cast<void>(recorder.OverlapCommands(queue, std::span<const void* const>(&secondOwner, 1), std::span(&second, 1), nullptr, overlapped, PassBreak::Dispatch));
+        return overlapped;
+    };
+    Require(joins(anywhere, anywhere), "two unordered address-based dispatches did not join");
+    Require(joins(anywhere, {4096, 8192, written}) && joins({4096, 8192, written}, anywhere), "an unordered dispatch writing in place did not join an address-based one");
+    Require(!joins(anywhere, {4096, 8192, written | Recorder::RunAccessStaged}) && !joins({4096, 8192, written | Recorder::RunAccessStaged}, anywhere), "a dispatch whose staged result is copied back later joined an address-based one");
+    Require(!joins({4096, 8192, written}, {4096, 8192, 0}), "a dispatch joined the run whose known result it reads");
+    Require(!joins({1, 2, written | Recorder::RunAccessImage}, {1, 2, Recorder::RunAccessImage}), "a dispatch joined the run whose storage image it reads");
+    Require(!joins(anywhere, anywhere, 2), "a dispatch of another queue joined the run");
+    recorder.Submit();
+    recorder.Sync();
+    std::cout << "address run accesses checked\n";
+}
+
 void dataRunAccessTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     std::unique_lock gpu(GpuMutex());
@@ -21291,6 +21404,9 @@ int main(int argc, char** argv) {
         dataWordPositionsTests();
         dataRefreshTests(device, recorder);
         dataRunAccessTests(device, recorder);
+        dispatchRunAccessTests();
+        addressRunAccessTests(recorder);
+        ownDispatchDataTests(device, recorder);
         imageMemoTests(device, recorder);
         minLodTests(device, recorder);
         uploadScratchReuseTests(device, recorder);

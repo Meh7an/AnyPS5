@@ -52,7 +52,7 @@ public:
     DeviceImageKeys::Insertion Insert(const Key& key, const DeviceImageValue& value);
     std::optional<DeviceImageValue> Find(const Key& key) const;
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);
-    void Publish(Recorder& recorder);
+    void Publish(Recorder& recorder, bool keepRun = false);
     std::vector<DeviceImageMiss> TakeMisses();
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();

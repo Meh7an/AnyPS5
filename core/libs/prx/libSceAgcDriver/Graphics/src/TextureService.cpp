@@ -125,12 +125,12 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
     for (const auto& registration : tables) static_cast<void>(context.textureService->Register(registration));
 }
 
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
+void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables, bool keepRun) {
     if (context.textureService == nullptr) return;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
-    context.textureService->Serve(served, recorder);
+    context.textureService->Serve(served, recorder, keepRun);
 }
 
 bool BindlessStatsRequested() {
@@ -1038,7 +1038,7 @@ void TextureService::checkMapping(Recorder& recorder) {
     retireNow(recorder);
 }
 
-void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
+void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder, bool keepRun) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
     const auto started = std::chrono::steady_clock::now();
     {
@@ -1065,7 +1065,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         retireNow(recorder);
         ++totals.serves;
     }
-    table.Publish(recorder);
+    table.Publish(recorder, keepRun);
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
 }

@@ -757,6 +757,34 @@ void discardTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+void openRunTests(const Device& device) {
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, 256u, 16u, 1u << 10u);
+    auto& table = *fixture.table;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    int owner = 0;
+    const void* owners = &owner;
+    const auto openRun = [&] {
+        static_cast<void>(recorder.Commands());
+        recorder.DeferDispatchBarrier(1u, std::span<const void* const>(&owners, 1u), {});
+    };
+    table.Publish(recorder);
+    openRun();
+    table.Publish(recorder, true);
+    Require(recorder.RunOpen(), "a publication without anything to upload closed the open dispatch run");
+    table.Publish(recorder);
+    Require(!recorder.RunOpen(), "a publication that may not keep the dispatch run left it open");
+    openRun();
+    Require(table.Insert(RecordKey(3u), DeviceImageValue{fixture.slots[5], 0x42u, 0u, 0u}) == DeviceImageKeys::Insertion::Updated, "updating a bindless entry did not report it");
+    table.Publish(recorder, true);
+    Require(!recorder.RunOpen(), "a bindless upload was recorded inside an open dispatch run");
+    recorder.Submit();
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "publication beside an open run tests passed\n";
+}
+
 void dedupTests(const Device& device) {
     constexpr std::uint32_t Records = 256u;
     constexpr std::uint32_t Missing = 64u;
@@ -1066,6 +1094,7 @@ int main(int argc, char** argv) {
         dedupTests(*device);
         growthTests(*device);
         discardTests(*device);
+        openRunTests(*device);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "bindless table test failed: " << error.what() << '\n';

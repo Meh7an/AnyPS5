@@ -26,6 +26,37 @@ bool GuestRangeSet::Overlaps(std::uint64_t begin, std::uint64_t end) const {
     return it != ranges.end() && it->first < end;
 }
 
+void DispatchRunAccess::Add(std::span<const Access> accesses) {
+    for (const auto& access : accesses) {
+        auto& kind = sets[kindOf(access)];
+        auto& set = (access[2] & Address) != 0 ? kind.anywhere : (access[2] & Staged) != 0 ? kind.staged : (access[2] & Written) != 0 ? kind.writes : kind.reads;
+        set.Insert(access[0], access[1]);
+    }
+}
+
+bool DispatchRunAccess::Conflicts(std::span<const Access> accesses, bool knownOnly, bool writesMeet) const {
+    return std::any_of(accesses.begin(), accesses.end(), [&](const Access& access) {
+        const auto& kind = sets[kindOf(access)];
+        const bool staged = (access[2] & Staged) != 0;
+        const bool anywhereMeets = knownOnly && !staged;
+        const bool skipsKnown = anywhereMeets && (access[2] & Address) != 0;
+        if (kind.staged.Overlaps(access[0], access[1])) return true;
+        if (!anywhereMeets && kind.anywhere.Overlaps(access[0], access[1])) return true;
+        if (skipsKnown) return false;
+        if (!(writesMeet && access[2] == Written) && kind.writes.Overlaps(access[0], access[1])) return true;
+        return (access[2] & Written) != 0 && kind.reads.Overlaps(access[0], access[1]);
+    });
+}
+
+void DispatchRunAccess::Clear() {
+    for (auto& kind : sets) {
+        kind.reads.Clear();
+        kind.writes.Clear();
+        kind.staged.Clear();
+        kind.anywhere.Clear();
+    }
+}
+
 bool PassHazards::overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const {
     if (set.Empty()) return false;
     return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return set.Overlaps(range.first, range.second); });

@@ -8592,6 +8592,27 @@ bool ShaderResources::RefreshData(VkCommandBuffer commands, const CompiledShader
     return refreshData(commands, shader, recorder);
 }
 
+std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareOwnData(Recorder& recorder, const CompiledShader& shader) const {
+    Require(shader.program != nullptr, "missing compiled shader");
+    if (_set == VK_NULL_HANDLE || usesBda || context.descriptorCache == nullptr || descriptorWrites.empty() || guestMemory.HasStagedRegions()) return {};
+    ValidatePushedImageData(shader);
+    std::vector<MovedBuffer> moved;
+    for (const auto& binding : shader.program->bindings) {
+        if (!DataRole(binding.role)) continue;
+        const auto held = std::ranges::find_if(bindings, [&](const Binding& candidate) { return candidate.layout.binding == binding.binding; });
+        if (held == bindings.end() || held->allocations.size() != 1) return {};
+        const auto index = held->allocations.front();
+        const auto size = binding.guestDescriptor.size() * sizeof(std::uint32_t);
+        if (allocations[index].guest || allocations[index].size != size) return {};
+        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) ValidateRuntimeResources(shader, std::as_bytes(std::span(binding.guestDescriptor)));
+        moved.push_back({index, 0, size, binding.guestDescriptor});
+    }
+    if (moved.empty()) return {};
+    auto own = PrepareDrawBindings(recorder, moved, true);
+    if (own != nullptr && own->allocation.set == VK_NULL_HANDLE) own.reset();
+    return own;
+}
+
 bool ShaderResources::refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder) {
     Require(shader.program != nullptr, "missing compiled shader");
     ValidatePushedImageData(shader);
@@ -12457,7 +12478,7 @@ bool ShaderResources::ReadsOverlap(std::uint64_t address, std::size_t bytes) con
 void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten) const {
     out.clear();
     guestMemory.RunAccesses(out);
-    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten | Recorder::RunAccessAddress});
     for (const auto& [image, written] : StorageImages()) {
         const auto handle = reinterpret_cast<std::uint64_t>(image);
         out.push_back({handle, handle + 1, Recorder::RunAccessImage | (written ? Recorder::RunAccessWritten : 0u)});
