@@ -43,6 +43,9 @@ constexpr std::uint32_t FilterPoint = 0;
 constexpr std::uint32_t FilterBilinear = 1;
 constexpr std::uint32_t MipNone = 0;
 constexpr std::uint32_t MipPoint = 1;
+constexpr std::uint32_t BorderTransparentBlack = 0;
+constexpr std::uint32_t BorderOpaqueBlack = 1;
+constexpr std::uint32_t BorderOpaqueWhite = 2;
 
 alignas(256) std::array<std::uint32_t, Threads * 4> Input{};
 alignas(256) std::array<std::uint32_t, Threads * 4> Output{};
@@ -52,6 +55,13 @@ alignas(256) constexpr std::array<std::uint32_t, 10> Gather2DLod{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf1100108, 0x00820602, 0xbf8c3f70, 0xe0781000,
     0x80010601, 0xbf810000,
 };
+
+alignas(256) constexpr std::array<std::uint32_t, 10> Gather2DLodOffset{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf1500108, 0x00820602, 0xbf8c3f70, 0xe0781000,
+    0x80010601, 0xbf810000,
+};
+
+constexpr std::array<std::uint32_t, 8> Offsets{0x0000u, 0x0002u, 0x0200u, 0x0202u, 0x003fu, 0x3f00u, 0x201fu, 0x3e05u};
 
 constexpr std::array<float, Threads> Lods{
     0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 0.49f, 0.5f,
@@ -71,6 +81,10 @@ struct Variant {
     std::int32_t biasRaw;
     std::uint32_t textureMinLodRaw;
     const char* name;
+    std::uint32_t borderColor = BorderTransparentBlack;
+    bool offset = false;
+    bool centres = false;
+    std::uint32_t gathered = 0u;
 };
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
@@ -97,7 +111,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor(const Variant& variant) {
         variant.clampX | (variant.clampY << 3u) | (ClampEdge << 6u),
         variant.minLodRaw | (variant.maxLodRaw << 12u),
         (static_cast<std::uint32_t>(variant.biasRaw) & 0x3fffu) | (variant.xyFilter << 20u) | (variant.xyFilter << 22u) | (variant.mipFilter << 26u),
-        0u,
+        variant.borderColor << 30u,
     };
 }
 
@@ -126,12 +140,30 @@ void FillTexels() {
     }
 }
 
-void FillInput() {
+struct Lane {
+    float u;
+    float v;
+    float lod;
+    std::uint32_t offset;
+};
+
+Lane LaneOf(std::uint32_t tid, const Variant& variant) {
+    const auto offset = variant.offset ? Offsets[tid % Offsets.size()] : 0u;
+    if (!variant.centres) return {-0.37f + 0.077f * static_cast<float>(tid), 1.31f - 0.053f * static_cast<float>(tid), Lods[tid], offset};
+    const auto level = tid % 4u;
+    const auto extent = static_cast<float>(Size >> level);
+    const auto x = static_cast<float>(tid % (Size >> level));
+    const auto y = static_cast<float>((tid / 4u) % (Size >> level));
+    return {std::nextafter((x + 0.5f) / extent, 0.0f), std::nextafter((y + 0.5f) / extent, 0.0f), static_cast<float>(level), offset};
+}
+
+void FillInput(const Variant& variant) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        Input[tid * 4u + 0u] = std::bit_cast<std::uint32_t>(-0.37f + 0.077f * static_cast<float>(tid));
-        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(1.31f - 0.053f * static_cast<float>(tid));
-        Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(Lods[tid]);
-        Input[tid * 4u + 3u] = 0u;
+        const auto lane = LaneOf(tid, variant);
+        const std::array<std::uint32_t, 4> words = variant.offset
+            ? std::array<std::uint32_t, 4>{lane.offset, std::bit_cast<std::uint32_t>(lane.u), std::bit_cast<std::uint32_t>(lane.v), std::bit_cast<std::uint32_t>(lane.lod)}
+            : std::array<std::uint32_t, 4>{std::bit_cast<std::uint32_t>(lane.u), std::bit_cast<std::uint32_t>(lane.v), std::bit_cast<std::uint32_t>(lane.lod), 0u};
+        std::copy(words.begin(), words.end(), Input.begin() + tid * 4u);
     }
 }
 
@@ -148,8 +180,22 @@ int Address(int coordinate, int extent, std::uint32_t clamp) {
 }
 
 bool Fallback(const Variant& variant) {
-    const auto border = [](std::uint32_t clamp) { return clamp == ClampHalfBorder || clamp == ClampBorder; };
-    return border(variant.clampX) || border(variant.clampY);
+    return variant.clampX == ClampHalfBorder || variant.clampY == ClampHalfBorder;
+}
+
+std::uint32_t Border(const Variant& variant) {
+    const auto one = variant.format == Format8888UNorm ? 255u : 1u;
+    return variant.borderColor == BorderOpaqueWhite || (variant.borderColor == BorderOpaqueBlack && variant.gathered == 3u) ? one : 0u;
+}
+
+int FirstTexel(float coordinate, int extent) {
+    const auto fixed = std::floor(coordinate * static_cast<float>(extent) * 256.0f + 0.5f);
+    return static_cast<int>(std::floor((fixed - 128.0f) / 256.0f));
+}
+
+int SignedOffset(std::uint32_t packed, std::uint32_t shift) {
+    const auto raw = static_cast<int>((packed >> shift) & 0x3fu);
+    return raw >= 32 ? raw - 64 : raw;
 }
 
 std::uint32_t Level(float lod, const Variant& variant) {
@@ -163,17 +209,28 @@ std::uint32_t Level(float lod, const Variant& variant) {
 }
 
 std::array<std::uint32_t, 4> Expected(std::uint32_t tid, const Variant& variant) {
-    const float u = std::bit_cast<float>(Input[tid * 4u + 0u]);
-    const float v = std::bit_cast<float>(Input[tid * 4u + 1u]);
-    const auto level = Level(std::bit_cast<float>(Input[tid * 4u + 2u]), variant);
+    const auto lane = LaneOf(tid, variant);
+    const auto level = Level(lane.lod, variant);
     const int extent = static_cast<int>(Size >> level);
-    const int left = static_cast<int>(std::floor(u * static_cast<float>(extent) - 0.5f));
-    const int top = static_cast<int>(std::floor(v * static_cast<float>(extent) - 0.5f));
+    const int left = FirstTexel(lane.u, extent) + SignedOffset(lane.offset, 0u);
+    const int top = FirstTexel(lane.v, extent) + SignedOffset(lane.offset, 8u);
+    const auto outside = [&](int coordinate, std::uint32_t clamp) { return (clamp == ClampBorder || clamp == ClampHalfBorder) && (coordinate < 0 || coordinate >= extent); };
     const auto texel = [&](int x, int y) {
-        if (Fallback(variant) && (x < 0 || y < 0 || x >= extent || y >= extent)) return 0u;
+        if (outside(x, variant.clampX) || outside(y, variant.clampY)) return Border(variant);
+        if (variant.gathered == 3u) return 255u;
         return static_cast<std::uint32_t>(Red(level, static_cast<std::uint32_t>(Address(x, extent, variant.clampX)), static_cast<std::uint32_t>(Address(y, extent, variant.clampY))));
     };
     return {texel(left, top + 1), texel(left + 1, top + 1), texel(left + 1, top), texel(left, top)};
+}
+
+std::span<const std::uint32_t> Code(const Variant& variant) {
+    alignas(256) static std::array<std::uint32_t, Gather2DLod.size()> alpha = [] {
+        auto words = Gather2DLod;
+        words[4] = (words[4] & ~0xf00u) | 0x800u;
+        return words;
+    }();
+    if (variant.gathered == 3u) return alpha;
+    return variant.offset ? std::span<const std::uint32_t>(Gather2DLodOffset) : std::span<const std::uint32_t>(Gather2DLod);
 }
 
 ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const Variant& variant) {
@@ -186,7 +243,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
-    const std::span<const std::uint32_t> code(Gather2DLod);
+    const auto code = Code(variant);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -200,9 +257,10 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
 }
 
 void Run(AgcDriver::VulkanDevice& device, const Variant& variant) {
+    FillInput(variant);
     Output.fill(0xdeadbeefu);
     const auto result = Compile(device, variant);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Gather2DLod.data()));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code(variant).data()));
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto expected = Expected(tid, variant);
@@ -214,7 +272,7 @@ void Run(AgcDriver::VulkanDevice& device, const Variant& variant) {
                 Require(std::fabs(scaled - std::round(scaled)) < 1e-3f, std::string(variant.name) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(scaled) + "/255, not a whole step");
                 actual = static_cast<std::uint32_t>(std::lround(scaled));
             }
-            Require(actual == expected[component], std::string(variant.name) + ": thread " + std::to_string(tid) + " (LOD " + std::to_string(Lods[tid]) + ", level " + std::to_string(Level(Lods[tid], variant)) + ") component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
+            Require(actual == expected[component], std::string(variant.name) + ": thread " + std::to_string(tid) + " (LOD " + std::to_string(LaneOf(tid, variant).lod) + ", level " + std::to_string(Level(LaneOf(tid, variant).lod, variant)) + ") component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
         }
     }
 }
@@ -226,7 +284,6 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillTexels();
-        FillInput();
         constexpr std::uint32_t AllLevels = 15u << 8u;
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "clamp to edge, point"});
         Run(*device, {Format8888UNorm, ClampWrap, ClampWrap, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "wrap, point"});
@@ -243,6 +300,16 @@ int main() {
         } else {
             std::puts("T# MIN_LOD cases skipped, the device has no VK_EXT_image_view_min_lod");
         }
+        Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "one step below texel centres", BorderTransparentBlack, false, true});
+        Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "offsets, clamp to edge", BorderTransparentBlack, true});
+        Run(*device, {Format8888UNorm, ClampWrap, ClampMirror, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "offsets, wrap and mirror", BorderTransparentBlack, true});
+        Run(*device, {Format8888UInt, ClampEdge, ClampWrap, FilterPoint, MipNone, 0u, AllLevels, 0, 0u, "offsets, MIP_FILTER none", BorderTransparentBlack, true});
+        Run(*device, {Format8888UNorm, ClampBorder, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border, transparent black"});
+        Run(*device, {Format8888UNorm, ClampBorder, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border on x, opaque white", BorderOpaqueWhite});
+        Run(*device, {Format8888UNorm, ClampEdge, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border on y, opaque black", BorderOpaqueBlack});
+        Run(*device, {Format8888UNorm, ClampBorder, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border, alpha of opaque black", BorderOpaqueBlack, false, false, 3u});
+        Run(*device, {Format8888UInt, ClampBorder, ClampBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border, opaque white, UINT", BorderOpaqueWhite});
+        Run(*device, {Format8888UNorm, ClampBorder, ClampBorder, FilterBilinear, MipPoint, 0u, AllLevels, 0, 0u, "offsets at texel centres, border", BorderTransparentBlack, true, true});
         Run(*device, {Format8888UNorm, ClampBorder, ClampHalfBorder, FilterPoint, MipPoint, 0u, AllLevels, 0, 0u, "border modes 6 and 4: base-level gather"});
         std::puts("image 2D explicit-LOD gather tests passed");
         return 0;
