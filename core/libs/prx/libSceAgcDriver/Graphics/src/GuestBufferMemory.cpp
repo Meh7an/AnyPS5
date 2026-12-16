@@ -8918,10 +8918,19 @@ bool GuestBufferMemory::HasStagedRegions() const {
     return std::any_of(regions.begin(), regions.end(), [](const auto& region) { return region.direct == nullptr && (region.gpuCopy || region.mirror != nullptr); });
 }
 
+void GuestBufferMemory::stampRecordedWrite(std::uint64_t begin, std::uint64_t end, std::uint64_t& recordOrder) const {
+    if (recordOrder == 0) recordOrder = NextRecordOrder();
+    directWritesOrder = recordOrder;
+    std::uint64_t order = 0;
+    static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
+    directWritesGeneration = std::max(directWritesGeneration, order);
+}
+
 void GuestBufferMemory::MarkStagedWrites() const {
+    std::uint64_t recordOrder = 0;
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
-        if (found != nullptr && found->gpuCopy && found->direct == nullptr) GuestMemory::MarkWritten(begin, static_cast<std::size_t>(end - begin));
+        if (found != nullptr && found->gpuCopy && found->direct == nullptr) stampRecordedWrite(begin, end, recordOrder);
     }
 }
 
@@ -8931,13 +8940,7 @@ void GuestBufferMemory::MarkDirectWrites() const {
         const auto* found = owner(begin, end);
         if (found == nullptr) continue;
         const auto& region = *found;
-        if (region.direct != nullptr || (region.gpuCopy && region.copiedBack)) {
-            if (recordOrder == 0) recordOrder = NextRecordOrder();
-            directWritesOrder = recordOrder;
-            std::uint64_t order = 0;
-            static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
-            directWritesGeneration = std::max(directWritesGeneration, order);
-        }
+        if (region.direct != nullptr || (region.gpuCopy && region.copiedBack)) stampRecordedWrite(begin, end, recordOrder);
     }
 }
 

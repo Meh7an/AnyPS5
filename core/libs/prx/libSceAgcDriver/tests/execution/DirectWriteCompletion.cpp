@@ -42,7 +42,9 @@ constexpr std::size_t Block = 0x10000;
 constexpr std::size_t SurfaceBytes = 4 * Block;
 constexpr std::size_t SettledImportBytes = 64 * Block;
 constexpr std::size_t Runs = SettledImportBytes / SurfaceBytes - 1;
-constexpr std::size_t Slots = 2 * (Runs + 1);
+constexpr std::uint32_t ComputeQueue = 0x20;
+constexpr std::array<std::uint32_t, 2> Queues{0, ComputeQueue};
+constexpr std::size_t Slots = 2 * Queues.size() * (Runs + 1);
 constexpr std::size_t ReservedBytes = Slots * SurfaceBytes;
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::uint32_t Stored = 0x12345678u;
@@ -202,7 +204,7 @@ void WriteOnceRecorded(const Surface& surface) {
     }
 }
 
-Outcome StoreAfterFill(const Surface& surface, bool cpuWrite) {
+Outcome StoreAfterFill(const Surface& surface, std::uint32_t queue, bool cpuWrite) {
     std::vector<std::uint32_t> copied(SurfaceBytes / 4u, Untouched);
     GuestAllocations::Mutation().Add(copied.data(), SurfaceBytes, true, true, true);
     struct Unregister {
@@ -219,7 +221,7 @@ Outcome StoreAfterFill(const Surface& surface, bool cpuWrite) {
         words.insert(words.end(), {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(at >> 32u), 1u, 0xffffffffu, 0x19u});
     }
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    AgcDriver::Submit(&packet, 0);
+    AgcDriver::Submit(&packet, queue);
     if (cpuWrite) {
         WriteOnceRecorded(surface);
         std::atomic_ref<std::uint32_t>(gate).store(1);
@@ -256,29 +258,34 @@ int main() {
         {
             std::vector<std::unique_ptr<Surface>> surfaces;
             for (std::size_t index = 0; index < Slots; ++index) surfaces.push_back(std::make_unique<Surface>(reservation.Slot(index)));
-            static_cast<void>(StoreAfterFill(*surfaces[0], false));
-            std::size_t kept = 0;
-            std::size_t dropped = 0;
-            for (std::size_t run = 1; run <= Runs; ++run) {
-                const auto outcome = StoreAfterFill(*surfaces[run], false);
-                kept += outcome == Outcome::Kept;
-                dropped += outcome == Outcome::Dropped;
+            for (std::size_t index = 0; index < Queues.size(); ++index) {
+                const auto queue = Queues[index];
+                const auto first = 2 * index * (Runs + 1);
+                static_cast<void>(StoreAfterFill(*surfaces[first], queue, false));
+                std::size_t kept = 0;
+                std::size_t dropped = 0;
+                for (std::size_t run = 1; run <= Runs; ++run) {
+                    const auto outcome = StoreAfterFill(*surfaces[first + run], queue, false);
+                    kept += outcome == Outcome::Kept;
+                    dropped += outcome == Outcome::Dropped;
+                }
+                AgcDriverWaitIdle_nid_postfix();
+                std::printf("[direct write completion] queue 0x%x: %zu of %zu runs held the image results pending, %zu dropped them\n", queue, kept + dropped, Runs, dropped);
+                Require(kept + dropped != 0, "direct write completion: no run held the image results pending");
+                Require(dropped == 0, "direct write completion: the completion of a buffer write dropped image results recorded after it");
+                const auto second = first + Runs + 1;
+                static_cast<void>(StoreAfterFill(*surfaces[second], queue, false));
+                std::size_t keptOverWrite = 0;
+                std::size_t lostWrites = 0;
+                for (std::size_t run = 1; run <= Runs; ++run) {
+                    keptOverWrite += StoreAfterFill(*surfaces[second + run], queue, true) == Outcome::Kept;
+                    lostWrites += surfaces[second + run]->Texels()[0] != Written;
+                }
+                AgcDriverWaitIdle_nid_postfix();
+                std::printf("[direct write completion] queue 0x%x: %zu of %zu runs with a CPU write before the completion kept the image results, %zu lost the write\n", queue, keptOverWrite, Runs, lostWrites);
+                Require(keptOverWrite == 0, "direct write completion: image results were kept over a CPU write made before the completion");
+                Require(lostWrites == 0, "direct write completion: a CPU write made before the completion was lost");
             }
-            AgcDriverWaitIdle_nid_postfix();
-            std::printf("[direct write completion] %zu of %zu runs held the image results pending, %zu dropped them\n", kept + dropped, Runs, dropped);
-            Require(kept + dropped != 0, "direct write completion: no run held the image results pending");
-            Require(dropped == 0, "direct write completion: the completion of a buffer write dropped image results recorded after it");
-            static_cast<void>(StoreAfterFill(*surfaces[Runs + 1], false));
-            std::size_t keptOverWrite = 0;
-            std::size_t lostWrites = 0;
-            for (std::size_t run = Runs + 2; run <= 2 * Runs + 1; ++run) {
-                keptOverWrite += StoreAfterFill(*surfaces[run], true) == Outcome::Kept;
-                lostWrites += surfaces[run]->Texels()[0] != Written;
-            }
-            AgcDriverWaitIdle_nid_postfix();
-            std::printf("[direct write completion] %zu of %zu runs with a CPU write before the completion kept the image results, %zu lost the write\n", keptOverWrite, Runs, lostWrites);
-            Require(keptOverWrite == 0, "direct write completion: image results were kept over a CPU write made before the completion");
-            Require(lostWrites == 0, "direct write completion: a CPU write made before the completion was lost");
         }
         AgcDriverShutdown_nid_postfix();
         std::puts("direct write completion tests passed");
